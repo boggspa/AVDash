@@ -9,8 +9,7 @@ public final class PowerMetricsServiceClient {
     private static let requestTimeout: TimeInterval = 7.0
 
     private let logger = Logger(subsystem: PowerMetricsServiceConstants.mainAppBundleID, category: "PowerMetricsServiceClient")
-    private let stateQueue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.PowerMetricsServiceClient")
-    private var connection: NSXPCConnection?
+    private let connections = ConnectionState()
 
     public init() {}
 
@@ -22,176 +21,107 @@ public final class PowerMetricsServiceClient {
         PowerMetricsServiceAvailability.isSupportedOS
     }
 
-    public func invalidate() {
-        let connectionToInvalidate = stateQueue.sync { () -> NSXPCConnection? in
-            let existing = connection
-            connection = nil
-            return existing
-        }
-        connectionToInvalidate?.invalidate()
+    public nonisolated func invalidate() {
+        connections.take()?.invalidate()
     }
 
     /// Connects to the helper and fetches one sample.
     public func fetchPowerMetricsSample(completion: @escaping (Data?) -> Void) {
-        guard isSupportedAndAvailable else {
-            completion(nil)
-            return
-        }
-
-        let connection = currentConnection()
-        let responseQueue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.PowerMetricsServiceClient.fetch")
-        var finished = false
-
-        @discardableResult
-        func finish(_ data: Data?) -> Bool {
-            responseQueue.sync {
-                guard !finished else { return false }
-                finished = true
-                completion(data)
-                return true
-            }
-        }
-
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in
-            self?.logger.error("PowerMetrics XPC request failed: \(error.localizedDescription, privacy: .public)")
-            if finish(nil) {
-                self?.invalidate()
-            }
-        }) as? PowerMetricsXPCProtocol else {
-            finish(nil)
-            invalidate()
-            return
-        }
-
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
-            guard finish(nil) else { return }
-            self?.logger.error("PowerMetrics XPC request timed out")
-            self?.invalidate()
-        }
-
-        proxy.fetchPowerMetricsSample { data in
-            finish(data)
+        performRequest("request", failure: nil, completion: completion) { proxy, reply in
+            proxy.fetchPowerMetricsSample(withReply: reply)
         }
     }
 
     public func ping(completion: @escaping (Bool) -> Void) {
-        guard isSupportedAndAvailable else {
-            completion(false)
-            return
-        }
-
-        let connection = currentConnection()
-        let responseQueue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.PowerMetricsServiceClient.ping")
-        var finished = false
-
-        @discardableResult
-        func finish(_ isReachable: Bool) -> Bool {
-            responseQueue.sync {
-                guard !finished else { return false }
-                finished = true
-                completion(isReachable)
-                return true
-            }
-        }
-
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in
-            self?.logger.error("PowerMetrics XPC ping failed: \(error.localizedDescription, privacy: .public)")
-            if finish(false) {
-                self?.invalidate()
-            }
-        }) as? PowerMetricsXPCProtocol else {
-            finish(false)
-            invalidate()
-            return
-        }
-
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
-            guard finish(false) else { return }
-            self?.logger.error("PowerMetrics XPC ping timed out")
-            self?.invalidate()
-        }
-
-        proxy.ping { response in
-            finish(response == "pong")
+        performRequest("ping", failure: false, completion: completion) { proxy, reply in
+            proxy.ping { reply($0 == "pong") }
         }
     }
 
     public func fetchHealth(completion: @escaping (PowerMetricsHealthSnapshot?) -> Void) {
-        guard isSupportedAndAvailable else {
-            completion(nil)
-            return
-        }
-
-        let connection = currentConnection()
-        let responseQueue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.PowerMetricsServiceClient.health")
-        var finished = false
-        let decoder = PropertyListDecoder()
-
-        @discardableResult
-        func finish(_ snapshot: PowerMetricsHealthSnapshot?) -> Bool {
-            responseQueue.sync {
-                guard !finished else { return false }
-                finished = true
-                completion(snapshot)
-                return true
+        performRequest("health", failure: nil, completion: completion) { proxy, reply in
+            proxy.fetchHealth { data in
+                reply(data.flatMap { try? PropertyListDecoder().decode(PowerMetricsHealthSnapshot.self, from: $0) })
             }
-        }
-
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in
-            self?.logger.error("PowerMetrics XPC health failed: \(error.localizedDescription, privacy: .public)")
-            if finish(nil) {
-                self?.invalidate()
-            }
-        }) as? PowerMetricsXPCProtocol else {
-            finish(nil)
-            invalidate()
-            return
-        }
-
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
-            guard finish(nil) else { return }
-            self?.logger.error("PowerMetrics XPC health timed out")
-            self?.invalidate()
-        }
-
-        proxy.fetchHealth { data in
-            guard let data,
-                  let snapshot = try? decoder.decode(PowerMetricsHealthSnapshot.self, from: data) else {
-                finish(nil)
-                return
-            }
-            finish(snapshot)
         }
     }
 
-    private func currentConnection() -> NSXPCConnection {
-        stateQueue.sync {
+    private func performRequest<Value>(
+        _ name: String,
+        failure: Value,
+        completion: @escaping (Value) -> Void,
+        send: (PowerMetricsXPCProtocol, @escaping (Value) -> Void) -> Void
+    ) {
+        guard isSupportedAndAvailable else {
+            completion(failure)
+            return
+        }
+
+        let connection = connections.current(machServiceName: PowerMetricsServiceConstants.activeMachServiceName, logger: logger)
+        let replyLock = NSLock()
+        var pending: ((Value) -> Void)? = completion
+
+        func takeCompletion() -> ((Value) -> Void)? {
+            replyLock.withLock {
+                defer { pending = nil }
+                return pending
+            }
+        }
+
+        let fail = { [weak connections, weak connection, logger] (reason: String) in
+            guard let completion = takeCompletion() else { return }
+            if let connection {
+                connections?.take(ifCurrent: connection)?.invalidate()
+            }
+            logger.error("PowerMetrics XPC \(name, privacy: .public) \(reason, privacy: .public)")
+            completion(failure)
+        }
+
+        let timeout = DispatchWorkItem { fail("timed out") }
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+            timeout.cancel()
+            fail("failed: \(error.localizedDescription)")
+        }) as? PowerMetricsXPCProtocol else {
+            fail("failed to obtain proxy")
+            return
+        }
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.requestTimeout, execute: timeout)
+        send(proxy) { value in
+            timeout.cancel()
+            takeCompletion()?(value)
+        }
+    }
+
+    private nonisolated final class ConnectionState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var connection: NSXPCConnection?
+
+        func take(ifCurrent expected: NSXPCConnection? = nil) -> NSXPCConnection? {
+            lock.withLock {
+                if let expected, connection !== expected { return nil }
+                defer { connection = nil }
+                return connection
+            }
+        }
+
+        func current(machServiceName: String, logger: Logger) -> NSXPCConnection {
+            lock.lock()
+            defer { lock.unlock() }
             if let connection {
                 return connection
             }
 
-            let connection = NSXPCConnection(
-                machServiceName: PowerMetricsServiceConstants.activeMachServiceName,
-                options: .privileged
-            )
+            let connection = NSXPCConnection(machServiceName: machServiceName, options: .privileged)
             connection.remoteObjectInterface = NSXPCInterface(with: PowerMetricsXPCProtocol.self)
             connection.invalidationHandler = { [weak self, weak connection] in
-                guard let self, let connection else { return }
-                self.stateQueue.async {
-                    if self.connection === connection {
-                        self.connection = nil
-                    }
-                }
-                self.logger.error("PowerMetrics XPC connection invalidated")
+                guard let connection, self?.take(ifCurrent: connection) != nil else { return }
+                logger.error("PowerMetrics XPC connection invalidated")
             }
             connection.interruptionHandler = { [weak self, weak connection] in
-                guard let self, let connection else { return }
-                self.stateQueue.async {
-                    if self.connection === connection {
-                        self.connection = nil
-                    }
-                }
-                self.logger.error("PowerMetrics XPC connection interrupted")
+                guard let connection, let interrupted = self?.take(ifCurrent: connection) else { return }
+                interrupted.invalidate()
+                logger.error("PowerMetrics XPC connection interrupted")
             }
             connection.resume()
             self.connection = connection

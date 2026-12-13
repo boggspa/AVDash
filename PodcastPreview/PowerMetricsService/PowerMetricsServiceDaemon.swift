@@ -9,28 +9,18 @@ import os.log
 final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
     private static let powermetricsTimeout: TimeInterval = 5.0
     private static let sampleReuseWindow: TimeInterval = 4.5
-    private static let usableSampleGraceWindow: TimeInterval = 8.0
     private static let maxPowerWatts: Double = 1_000
     private static let maxCPUFrequencyHz: Double = 10_000_000_000
     private static let maxGPUFrequencyHz: Double = 10_000_000_000
-    private static let diagnosticTimestampFormatter = ISO8601DateFormatter()
+    private let diagnosticTimestampFormatter = ISO8601DateFormatter()
 
     private let logger = Logger(subsystem: PowerMetricsServiceConstants.activeHelperBundleID, category: "Daemon")
     private let samplingStateQueue = DispatchQueue(
         label: "com.chrisizatt.PodcastPreview.PowerMetricsServiceDaemon"
     )
     private var pendingReplies: [(Data?) -> Void] = []
-    private var isSampling = false
+    private var health = PowerMetricsHealthSnapshot()
     private var lastSampleData: Data?
-    private var lastSampleDate: Date?
-    private var lastUsableSampleData: Data?
-    private var lastUsableSampleDate: Date?
-    private var consecutiveFailureCount = 0
-    private var lastFailureReason: String?
-    private var lastExitStatus: Int32?
-    private var lastDurationSeconds: TimeInterval?
-    private var lastStderrSuffix: String?
-    private var lastPayloadTopLevelKeys: [String] = []
 
     func ping(withReply reply: @escaping (String) -> Void) {
         reply("pong")
@@ -38,18 +28,7 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
 
     func fetchHealth(withReply reply: @escaping (Data?) -> Void) {
         samplingStateQueue.async {
-            let snapshot = PowerMetricsHealthSnapshot(
-                isSampling: self.isSampling,
-                lastSampleDate: self.lastSampleDate,
-                lastUsableSampleDate: self.lastUsableSampleDate,
-                consecutiveFailureCount: self.consecutiveFailureCount,
-                lastFailureReason: self.lastFailureReason,
-                lastExitStatus: self.lastExitStatus,
-                lastDurationSeconds: self.lastDurationSeconds,
-                lastStderrSuffix: self.lastStderrSuffix,
-                lastPayloadTopLevelKeys: self.lastPayloadTopLevelKeys
-            )
-            reply(try? PropertyListEncoder.powerMetricsHealthEncoder.encode(snapshot))
+            reply(try? PropertyListEncoder.powerMetricsHealthEncoder.encode(self.health))
         }
     }
 
@@ -57,50 +36,39 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
         samplingStateQueue.async {
             let now = Date()
 
-            if let lastSampleData = self.lastSampleData,
-               let lastSampleDate = self.lastSampleDate,
+            if let lastSampleDate = self.health.lastSampleDate,
                now.timeIntervalSince(lastSampleDate) < Self.sampleReuseWindow {
-                reply(lastSampleData)
+                reply(self.lastSampleData)
                 return
             }
 
             self.pendingReplies.append(reply)
-            guard !self.isSampling else { return }
-            self.isSampling = true
+            guard !self.health.isSampling else { return }
+            self.health.isSampling = true
 
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self else { return }
-                let (data, isUsable) = self.resolvePowerMetricsSample()
+                let (data, diagnostics) = self.resolvePowerMetricsSample()
 
                 self.samplingStateQueue.async {
                     let completionDate = Date()
-                    var resolvedData = data
-
-                    if isUsable, let data {
-                        self.lastUsableSampleData = data
-                        self.lastUsableSampleDate = completionDate
-                        self.consecutiveFailureCount = 0
-                        self.lastFailureReason = nil
-                    } else if let lastUsableSampleData = self.lastUsableSampleData,
-                              let lastUsableSampleDate = self.lastUsableSampleDate,
-                              completionDate.timeIntervalSince(lastUsableSampleDate) < Self.usableSampleGraceWindow {
-                        resolvedData = lastUsableSampleData
-                        self.consecutiveFailureCount += 1
-                        self.writeDiagnostic("reusing recent usable power sample after helper refresh failed")
+                    var completed = diagnostics
+                    completed.lastSampleDate = completionDate
+                    if completed.lastFailureReason == nil {
+                        completed.lastUsableSampleDate = completionDate
                     } else {
-                        self.consecutiveFailureCount += 1
+                        completed.lastUsableSampleDate = self.health.lastUsableSampleDate
+                        completed.consecutiveFailureCount = self.health.consecutiveFailureCount + 1
                     }
-
-                    self.lastSampleData = resolvedData
-                    self.lastSampleDate = completionDate
-                    self.isSampling = false
+                    self.health = completed
+                    self.lastSampleData = data
 
                     let replies = self.pendingReplies
                     self.pendingReplies.removeAll()
-                    replies.forEach { $0(resolvedData) }
+                    replies.forEach { $0(data) }
 
-                    if self.consecutiveFailureCount >= 3 {
-                        self.writeDiagnostic("exiting after \(self.consecutiveFailureCount) consecutive power sample failures")
+                    if completed.consecutiveFailureCount >= 3 {
+                        self.writeDiagnostic("exiting after \(completed.consecutiveFailureCount) consecutive power sample failures")
                         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
                             exit(EX_TEMPFAIL)
                         }
@@ -111,7 +79,7 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
     }
 
     private func writeDiagnostic(_ message: String) {
-        let timestamp = Self.diagnosticTimestampFormatter.string(from: Date())
+        let timestamp = diagnosticTimestampFormatter.string(from: Date())
         let line = "[\(timestamp)] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
         FileHandle.standardError.write(data)
@@ -119,56 +87,47 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
 
     private struct NormalizedSample {
         let data: Data
-        let isUsable: Bool
         let topLevelKeys: [String]
     }
 
-    private func resolvePowerMetricsSample() -> (Data?, Bool) {
+    private func resolvePowerMetricsSample() -> (Data?, PowerMetricsHealthSnapshot) {
+        var diagnostics = PowerMetricsHealthSnapshot()
         do {
             let result = try runPowermetricsOnce()
-            lastExitStatus = result.exitStatus
-            lastDurationSeconds = result.durationSeconds
-            lastStderrSuffix = result.stderrSuffix
+            diagnostics.lastExitStatus = result.exitStatus
+            diagnostics.lastDurationSeconds = result.durationSeconds
+            diagnostics.lastStderrSuffix = result.stderrSuffix
 
             if result.timedOut {
-                lastFailureReason = "powermetrics-timeout"
+                diagnostics.lastFailureReason = "powermetrics-timeout"
                 logger.error("powermetrics timed out after \(Self.powermetricsTimeout, format: .fixed(precision: 1))s")
                 if !result.stderrSuffix.isEmpty {
                     writeDiagnostic("powermetrics timeout stderr: \(result.stderrSuffix)")
                 }
-                return (makeDiagnosticFallbackPayload(reason: "powermetrics-timeout"), false)
-            }
-
-            if result.exitStatus != 0 {
-                lastFailureReason = "powermetrics-exit-\(result.exitStatus)"
+            } else if result.exitStatus != 0 {
+                diagnostics.lastFailureReason = "powermetrics-exit-\(result.exitStatus)"
                 if !result.stderrSuffix.isEmpty {
                     writeDiagnostic("powermetrics exited \(result.exitStatus): \(result.stderrSuffix)")
                 } else {
                     writeDiagnostic("powermetrics exited with status \(result.exitStatus) and no stderr")
                 }
-                return (makeDiagnosticFallbackPayload(reason: "powermetrics-exit-\(result.exitStatus)"), false)
-            }
-
-            if !result.stdoutData.isEmpty {
-                if let normalized = try normalizedPowerMetricsPayload(from: result.stdoutData) {
-                    lastPayloadTopLevelKeys = normalized.topLevelKeys
-                    return (normalized.data, normalized.isUsable)
-                }
-
-                lastFailureReason = "unusable-powermetrics-payload"
-                writeDiagnostic("powermetrics returned data, but normalization produced no usable payload")
-            } else {
-                lastFailureReason = "powermetrics-empty-stdout"
+            } else if result.stdoutData.isEmpty {
+                diagnostics.lastFailureReason = "powermetrics-empty-stdout"
                 writeDiagnostic("powermetrics exited 0 with empty stdout after \(String(format: "%.2f", result.durationSeconds))s")
+            } else if let normalized = try normalizedPowerMetricsPayload(from: result.stdoutData) {
+                diagnostics.lastPayloadTopLevelKeys = normalized.topLevelKeys
+                return (normalized.data, diagnostics)
+            } else {
+                diagnostics.lastFailureReason = "unusable-powermetrics-payload"
+                writeDiagnostic("powermetrics returned data, but normalization produced no usable payload")
             }
         } catch {
             logger.error("powermetrics execution error: \(String(describing: error as NSError))")
-            lastFailureReason = "powermetrics-execution-error"
+            diagnostics.lastFailureReason = "powermetrics-execution-error"
             writeDiagnostic("powermetrics execution error: \(error.localizedDescription)")
         }
 
-        writeDiagnostic("returning diagnostic fallback payload instead of numeric power readings")
-        return (makeDiagnosticFallbackPayload(reason: lastFailureReason ?? "powermetrics-unavailable"), false)
+        return (makeDiagnosticFallbackPayload(reason: diagnostics.lastFailureReason ?? "powermetrics-unavailable"), diagnostics)
     }
 
     private func makeDiagnosticFallbackPayload(reason: String) -> Data? {
@@ -226,12 +185,10 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
         let isUsable = [cpuPower, gpuPower, anePower, combinedPower].compactMap { $0 }.contains(where: { $0 > 0 })
             || (gpuFrequencyHz ?? 0) > 0
             || perCoreFrequencies.contains(where: { $0 > 0 })
-        guard isUsable else {
-            lastFailureReason = "no-usable-power-fields"
-            return nil
-        }
+        guard isUsable else { return nil }
 
         let normalized: [String: Any] = [
+            "sample_id": UUID().uuidString,
             "processor": normalizedProcessor,
             "gpu": normalizedGPU,
             "thermal": root["thermal"] as? [String: Any] ?? [:],
@@ -243,7 +200,7 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
             format: .xml,
             options: 0
         )
-        return NormalizedSample(data: serializedData, isUsable: isUsable, topLevelKeys: topLevelKeys)
+        return NormalizedSample(data: serializedData, topLevelKeys: topLevelKeys)
     }
     
     /// Extracts CPU power with fallback for Intel Macs
@@ -324,25 +281,6 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
         let err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        let ioQueue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.PowerMetricsServiceDaemon.powermetricsIO")
-        var stdoutData = Data()
-        var stderrData = Data()
-
-        out.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
-            ioQueue.async {
-                stdoutData.append(chunk)
-            }
-        }
-
-        err.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
-            ioQueue.async {
-                stderrData.append(chunk)
-            }
-        }
 
         let exitSemaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
@@ -350,6 +288,17 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
         }
 
         try process.run()
+        let drains = DispatchGroup()
+        let ioQueue = DispatchQueue.global(qos: .utility)
+        var stdoutData = Data()
+        var stderrData = Data()
+        ioQueue.async(group: drains, execute: DispatchWorkItem {
+            stdoutData = (try? out.fileHandleForReading.readToEnd()) ?? Data()
+        })
+        ioQueue.async(group: drains, execute: DispatchWorkItem {
+            stderrData = (try? err.fileHandleForReading.readToEnd()) ?? Data()
+        })
+
         let waitResult = exitSemaphore.wait(timeout: .now() + Self.powermetricsTimeout)
         var timedOut = false
         if waitResult != .success {
@@ -363,25 +312,12 @@ final class PowerMetricsServiceDaemon: NSObject, PowerMetricsXPCProtocol {
             }
         }
 
-        out.fileHandleForReading.readabilityHandler = nil
-        err.fileHandleForReading.readabilityHandler = nil
-
-        if !process.isRunning {
-            let remainingOut = out.fileHandleForReading.readDataToEndOfFile()
-            let remainingErr = err.fileHandleForReading.readDataToEndOfFile()
-            ioQueue.sync {
-                stdoutData.append(remainingOut)
-                stderrData.append(remainingErr)
-            }
-        } else {
-            ioQueue.sync {}
-        }
-
+        let drained = !process.isRunning && drains.wait(timeout: .now() + 0.5) == .success
         return PowermetricsRunResult(
-            stdoutData: stdoutData,
-            stderrSuffix: Self.diagnosticSuffix(from: stderrData),
+            stdoutData: drained ? stdoutData : Data(),
+            stderrSuffix: drained ? Self.diagnosticSuffix(from: stderrData) : "Timed out draining process output",
             exitStatus: process.isRunning ? -1 : process.terminationStatus,
-            timedOut: timedOut,
+            timedOut: timedOut || !drained,
             durationSeconds: Date().timeIntervalSince(startDate)
         )
     }

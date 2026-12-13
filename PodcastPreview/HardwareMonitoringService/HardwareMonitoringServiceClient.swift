@@ -12,19 +12,7 @@ final class HardwareMonitoringServiceClient {
         subsystem: HardwareMonitoringServiceConstants.mainAppBundleID,
         category: "HardwareMonitoringServiceClient"
     )
-    private let encoder: PropertyListEncoder = {
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .binary
-        return encoder
-    }()
-    private let decoder = PropertyListDecoder()
-    private var connection: NSXPCConnection?
-    private let stateQueue = DispatchQueue(label: "HardwareMonitoringServiceClient.state")
-    private let legacyDescriptor = LegacyUserLaunchAgentDescriptor(
-        plistName: HardwareMonitoringServiceConstants.legacyLaunchAgentPlistName,
-        label: HardwareMonitoringServiceConstants.legacyLaunchAgentLabel,
-        helperExecutableName: HardwareMonitoringServiceConstants.legacyLaunchAgentHelperExecutableName
-    )
+    private let connections = ConnectionState()
 
     private var activeMachServiceName: String {
         if HardwareMonitoringServiceAvailability.usesSMAppServiceDaemon {
@@ -50,24 +38,21 @@ final class HardwareMonitoringServiceClient {
         }
 
         let semaphore = DispatchSemaphore(value: 0)
-        var isReachable = false
-
+        var reachable = false
         fetchStatus { snapshot in
-            isReachable = snapshot != nil
+            reachable = snapshot != nil
             semaphore.signal()
         }
-
-        _ = semaphore.wait(timeout: .now() + timeout)
-        return isReachable
+        guard semaphore.wait(timeout: .now() + timeout) == .success else { return false }
+        return reachable
     }
 
     deinit {
         invalidate()
     }
 
-    func invalidate() {
-        connection?.invalidate()
-        connection = nil
+    nonisolated func invalidate() {
+        connections.take()?.invalidate()
     }
 
     func fetchStatus(completion: @escaping (HardwareCollectorStatusSnapshot?) -> Void) {
@@ -93,7 +78,7 @@ final class HardwareMonitoringServiceClient {
         completion: @escaping (HardwareCollectorStatusSnapshot?) -> Void
     ) {
         let request = HardwareCollectionProfileRequest(profile: profile)
-        send(request, completion: completion) { proxy, data, reply in
+        send(request, timeout: Self.liveRequestTimeout, completion: completion) { proxy, data, reply in
             proxy.setCollectionProfile(data, reply: reply)
         }
     }
@@ -293,6 +278,7 @@ final class HardwareMonitoringServiceClient {
 
     private func send<Request: Encodable, Reply: Decodable>(
         _ request: Request,
+        timeout: TimeInterval = HardwareMonitoringServiceClient.historyRequestTimeout,
         completion: @escaping (Reply?) -> Void,
         operation: (HardwareMonitoringXPCProtocol, Data, @escaping (Data?) -> Void) -> Void
     ) {
@@ -301,19 +287,16 @@ final class HardwareMonitoringServiceClient {
             return
         }
 
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
         guard let data = try? encoder.encode(request) else {
             completion(nil)
             return
         }
 
-        performDecodedRequest(timeout: Self.historyRequestTimeout, completion: completion) { proxy, reply in
+        performDecodedRequest(timeout: timeout, completion: completion) { proxy, reply in
             operation(proxy, data, reply)
         }
-    }
-
-    private func decode<T: Decodable>(_ type: T.Type, from data: Data?) -> T? {
-        guard let data else { return nil }
-        return try? decoder.decode(T.self, from: data)
     }
 
     private func performDecodedRequest<Reply: Decodable>(
@@ -326,103 +309,74 @@ final class HardwareMonitoringServiceClient {
             return
         }
 
-        let connection = ensureConnection()
-        let finishQueue = DispatchQueue(label: "HardwareMonitoringServiceClient.request")
-        var finished = false
+        let privileged = HardwareMonitoringServiceAvailability.usesSMAppServiceDaemon
+            || HardwareMonitoringServiceAvailability.usesLegacyPrivilegedHelper
+        let connection = connections.current(name: activeMachServiceName, privileged: privileged, logger: logger)
+        let lock = NSLock()
+        var pending: ((Reply?) -> Void)? = completion
 
-        @discardableResult
-        func finish(_ value: Reply?) -> Bool {
-            finishQueue.sync {
-                guard !finished else { return false }
-                finished = true
-                completion(value)
-                return true
+        func takeCompletion() -> ((Reply?) -> Void)? {
+            lock.withLock {
+                defer { pending = nil }
+                return pending
             }
         }
 
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in
-            self?.logger.error("Hardware monitoring XPC error: \(String(describing: error as NSError))")
-            if finish(nil) {
-                self?.resetConnection(connection)
-            }
+        let timeoutTask = DispatchWorkItem { [logger] in
+            guard let completion = takeCompletion() else { return }
+            logger.error("Hardware monitoring XPC request timed out after \(timeout, format: .fixed(precision: 1))s")
+            completion(nil)
+        }
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak connections, weak connection, logger] error in
+            guard let completion = takeCompletion() else { return }
+            timeoutTask.cancel()
+            if let connection { connections?.take(ifCurrent: connection)?.invalidate() }
+            logger.error("Hardware monitoring XPC error: \(String(describing: error as NSError))")
+            completion(nil)
         }) as? HardwareMonitoringXPCProtocol else {
-            finish(nil)
-            resetConnection(connection)
+            connections.take(ifCurrent: connection)?.invalidate()
+            takeCompletion()?(nil)
             return
         }
 
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
-            guard finish(nil) else { return }
-            self?.logger.error("Hardware monitoring XPC request timed out after \(timeout, format: .fixed(precision: 1))s")
-            self?.resetConnection(connection)
-        }
-
-        operation(proxy) { [weak self] data in
-            guard let self else {
-                finish(nil)
-                return
-            }
-            finish(self.decode(Reply.self, from: data))
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutTask)
+        operation(proxy) { data in
+            let decoded = data.flatMap { try? PropertyListDecoder().decode(Reply.self, from: $0) }
+            guard let completion = takeCompletion() else { return }
+            timeoutTask.cancel()
+            completion(decoded)
         }
     }
 
-    private func remoteProxy(completion: @escaping () -> Void) -> HardwareMonitoringXPCProtocol? {
-        let connection = ensureConnection()
-        let proxy = connection.remoteObjectProxyWithErrorHandler { [weak self] error in
-            self?.logger.error("Hardware monitoring XPC error: \(String(describing: error as NSError))")
-            self?.resetConnection(connection)
-            completion()
-        }
-        return proxy as? HardwareMonitoringXPCProtocol
-    }
+    private nonisolated final class ConnectionState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var connection: NSXPCConnection?
 
-    private func ensureConnection() -> NSXPCConnection {
-        stateQueue.sync {
-            if let connection {
+        func take(ifCurrent expected: NSXPCConnection? = nil) -> NSXPCConnection? {
+            lock.withLock {
+                if let expected, connection !== expected { return nil }
+                defer { connection = nil }
                 return connection
             }
-
-            let connection: NSXPCConnection
-            if HardwareMonitoringServiceAvailability.usesSMAppServiceDaemon
-                || HardwareMonitoringServiceAvailability.usesLegacyPrivilegedHelper {
-                connection = NSXPCConnection(
-                    machServiceName: activeMachServiceName,
-                    options: .privileged
-                )
-            } else {
-                connection = NSXPCConnection(machServiceName: activeMachServiceName)
-            }
-            connection.remoteObjectInterface = NSXPCInterface(with: HardwareMonitoringXPCProtocol.self)
-            connection.invalidationHandler = { [weak self, weak connection] in
-                guard let self, let connection else { return }
-                self.stateQueue.async {
-                    if self.connection === connection { self.connection = nil }
-                }
-                self.logger.error("Hardware monitoring XPC connection invalidated")
-            }
-            connection.interruptionHandler = { [weak self, weak connection] in
-                guard let self, let connection else { return }
-                self.stateQueue.async {
-                    if self.connection === connection { self.connection = nil }
-                }
-                self.logger.error("Hardware monitoring XPC connection interrupted")
-            }
-            connection.resume()
-            self.connection = connection
-            return connection
         }
-    }
 
-    private func resetConnection(_ staleConnection: NSXPCConnection?) {
-        stateQueue.async { [weak self] in
-            guard let self else { return }
-            guard let staleConnection else {
-                self.connection = nil
-                return
-            }
-            if self.connection === staleConnection {
-                staleConnection.invalidate()
-                self.connection = nil
+        func current(name: String, privileged: Bool, logger: Logger) -> NSXPCConnection {
+            lock.withLock {
+                if let connection { return connection }
+                let connection = NSXPCConnection(machServiceName: name, options: privileged ? .privileged : [])
+                connection.remoteObjectInterface = NSXPCInterface(with: HardwareMonitoringXPCProtocol.self)
+                connection.invalidationHandler = { [weak self, weak connection] in
+                    guard let connection, self?.take(ifCurrent: connection) != nil else { return }
+                    logger.error("Hardware monitoring XPC connection invalidated")
+                }
+                connection.interruptionHandler = { [weak self, weak connection] in
+                    guard let connection, let stale = self?.take(ifCurrent: connection) else { return }
+                    stale.invalidate()
+                    logger.error("Hardware monitoring XPC connection interrupted")
+                }
+                connection.resume()
+                self.connection = connection
+                return connection
             }
         }
     }

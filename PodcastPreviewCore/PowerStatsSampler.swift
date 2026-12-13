@@ -366,6 +366,13 @@ public final class PowerStatsSampler: ObservableObject {
                 guard self.pendingRequest == request else { return }
                 self.pendingRequest = nil
 
+                var snapshot = HardwareSnapshot(timestamp: timestamp)
+                snapshot.setMetric(.systemUptimeSeconds, value: systemSnapshot.uptimeSeconds)
+                if livePowerReadings.isReplay(of: self.lastUsableLivePowerReadings, at: timestamp) {
+                    self.latestSnapshot = snapshot
+                    return
+                }
+
                 var displayReadings = livePowerReadings
                 if livePowerReadings.hasUsableReadings {
                     displayReadings.sampleStatus = .live
@@ -455,8 +462,6 @@ public final class PowerStatsSampler: ObservableObject {
                 self.gpuFrequencySeries = self.gpuFrequencySeriesBuffer
                 self.perCoreFrequencySeries = self.perCoreFrequencySeriesBuffers
 
-                var snapshot = HardwareSnapshot(timestamp: timestamp)
-                snapshot.setMetric(.systemUptimeSeconds, value: systemSnapshot.uptimeSeconds)
                 if shouldRecordLivePower, let cpuPowerWatts = displayReadings.cpuPowerWattsValue {
                     snapshot.setMetric(.cpuPowerWatts, value: cpuPowerWatts)
                 }
@@ -629,6 +634,15 @@ public final class PowerStatsSampler: ObservableObject {
         var lastUsablePowerSampleDate: Date?
         var source: String
         var failureReason: String?
+        var sampleID: String?
+        var legacyHelperPayload: Data?
+
+        func isReplay(of previous: LivePowerReadings?, at date: Date) -> Bool {
+            guard let previous else { return false }
+            if let sampleID { return sampleID == previous.sampleID }
+            guard let legacyHelperPayload, let lastDate = previous.lastUsablePowerSampleDate else { return false }
+            return date.timeIntervalSince(lastDate) < 4.5 && legacyHelperPayload == previous.legacyHelperPayload
+        }
 
         var hasUsableReadings: Bool {
             Self.hasUsableReadings(
@@ -695,6 +709,10 @@ public final class PowerStatsSampler: ObservableObject {
         let normalizedData = data.trimmingTrailingNULBytes()
         guard let plist = try? PropertyListSerialization.propertyList(from: normalizedData, options: [], format: nil) as? [String: Any] else {
             return nil
+        }
+
+        if let diagnostic = plist["diagnostic"] as? [String: Any], let reason = diagnostic["reason"] as? String {
+            return unavailableReadings(source: source, reason: reason)
         }
 
         let processor = plist["processor"] as? [String: Any]
@@ -806,6 +824,8 @@ public final class PowerStatsSampler: ObservableObject {
             "GPU \(gpuFreqText)"
         ].joined(separator: "  ·  ")
 
+        let sampleID = plist["sample_id"] as? String
+        let legacyHelper = sampleID == nil && plist["generated_by"] as? String == "PowerMetricsServiceDaemon normalized"
         return LivePowerReadings(
             cpuPowerWattsValue: cpuPowerWatts,
             cpuPowerWattsText: cpuText,
@@ -824,7 +844,9 @@ public final class PowerStatsSampler: ObservableObject {
             lastPowerSampleDate: Date(),
             lastUsablePowerSampleDate: Date(),
             source: source,
-            failureReason: nil
+            failureReason: nil,
+            sampleID: sampleID,
+            legacyHelperPayload: legacyHelper ? normalizedData : nil
         )
     }
 

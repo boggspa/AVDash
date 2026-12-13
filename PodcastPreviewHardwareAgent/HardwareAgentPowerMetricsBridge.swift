@@ -19,68 +19,71 @@ private enum HardwareAgentPowerMetricsConstants {
     static let loggingSubsystem = "com.chrisizatt.PodcastPreview.HardwareAgent.PowerMetrics"
 }
 
-private final class HardwareAgentPowerMetricsServiceClient {
+private final class HardwareAgentPowerMetricsServiceClient: @unchecked Sendable {
     private static let requestTimeout: TimeInterval = 7.0
 
     private let logger = Logger(
         subsystem: HardwareAgentPowerMetricsConstants.loggingSubsystem,
         category: "Client"
     )
-    private let stateQueue = DispatchQueue(
-        label: "com.chrisizatt.PodcastPreview.HardwareAgent.PowerMetricsClient"
-    )
+    private let connectionLock = NSLock()
     private var connection: NSXPCConnection?
 
+    deinit {
+        invalidate()
+    }
+
     func invalidate() {
-        let staleConnection = stateQueue.sync { () -> NSXPCConnection? in
-            let existing = connection
-            connection = nil
-            return existing
+        takeConnection()?.invalidate()
+    }
+
+    private func takeConnection(ifCurrent expected: NSXPCConnection? = nil) -> NSXPCConnection? {
+        connectionLock.withLock {
+            if let expected, connection !== expected { return nil }
+            defer { connection = nil }
+            return connection
         }
-        staleConnection?.invalidate()
     }
 
     func fetchPowerMetricsSample(completion: @escaping @Sendable (Data?) -> Void) {
         let connection = currentConnection()
-        let responseQueue = DispatchQueue(
-            label: "com.chrisizatt.PodcastPreview.HardwareAgent.PowerMetricsClient.fetch"
-        )
-        var finished = false
+        let replyLock = NSLock()
+        var pending: (@Sendable (Data?) -> Void)? = completion
 
-        @discardableResult
-        func finish(_ data: Data?) -> Bool {
-            responseQueue.sync {
-                guard !finished else { return false }
-                finished = true
-                completion(data)
-                return true
+        func takeCompletion() -> (@Sendable (Data?) -> Void)? {
+            replyLock.withLock {
+                defer { pending = nil }
+                return pending
             }
         }
 
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in
-            self?.logger.error("Power metrics XPC request failed: \(error.localizedDescription, privacy: .public)")
-            if finish(nil) {
-                self?.invalidate()
+        let fail = { [weak self, weak connection] (reason: String) in
+            guard let completion = takeCompletion() else { return }
+            if let connection {
+                self?.takeConnection(ifCurrent: connection)?.invalidate()
             }
+            self?.logger.error("Power metrics XPC request \(reason, privacy: .public)")
+            completion(nil)
+        }
+
+        let timeout = DispatchWorkItem { fail("timed out") }
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+            timeout.cancel()
+            fail("failed: \(error.localizedDescription)")
         }) as? HardwareAgentPowerMetricsXPCProtocol else {
-            finish(nil)
-            invalidate()
+            fail("failed to obtain proxy")
             return
         }
 
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
-            guard finish(nil) else { return }
-            self?.logger.error("Power metrics XPC request timed out")
-            self?.invalidate()
-        }
-
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.requestTimeout, execute: timeout)
         proxy.fetchPowerMetricsSample { data in
-            finish(data)
+            timeout.cancel()
+            takeCompletion()?(data)
         }
     }
 
     private func currentConnection() -> NSXPCConnection {
-        stateQueue.sync {
+        connectionLock.withLock {
             if let connection {
                 return connection
             }
@@ -92,19 +95,11 @@ private final class HardwareAgentPowerMetricsServiceClient {
             connection.remoteObjectInterface = NSXPCInterface(with: HardwareAgentPowerMetricsXPCProtocol.self)
             connection.invalidationHandler = { [weak self, weak connection] in
                 guard let self, let connection else { return }
-                self.stateQueue.async {
-                    if self.connection === connection {
-                        self.connection = nil
-                    }
-                }
+                _ = self.takeConnection(ifCurrent: connection)
             }
             connection.interruptionHandler = { [weak self, weak connection] in
                 guard let self, let connection else { return }
-                self.stateQueue.async {
-                    if self.connection === connection {
-                        self.connection = nil
-                    }
-                }
+                self.takeConnection(ifCurrent: connection)?.invalidate()
             }
             connection.resume()
             self.connection = connection
