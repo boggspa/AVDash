@@ -5,8 +5,9 @@ frameworks, DerivedData, SwiftPM checkouts, or tool caches here.
 
 Current dependency layout:
 
-- `Vendor/AVCMeterKit/` is a checked-in source snapshot. The normal
-  PodcastPreview build does not read it directly.
+- `Vendor/AVCMeterKit/` is a checked-in source snapshot. Use XcodeGen and
+  `Scripts/build_vendored_avcmeterkit.sh` for a universal framework without
+  FireWire. Set `USE_VENDORED_AVCMETER=1` when staging this variant.
 - Release framework builds use `Scripts/build_avcmeterkit.sh`, which expects an
   AVCMeter checkout at `../AVCMeter` by default, or at `AVCMETER_ROOT`.
 - FireWireNetBridge is treated as a sibling source checkout rather than a

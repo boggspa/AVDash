@@ -332,6 +332,11 @@ sign_item() {
   fi
 
   echo "Signing external code: ${item}"
+  case "${item}" in
+    */AVCMeterKit.framework|*/AudioVisualiserConverterKit.framework)
+      /bin/rm -rf "${item}/Modules" "${item}/Versions/A/Modules"
+      ;;
+  esac
   /usr/bin/codesign "${args[@]}" "${item}"
   /usr/bin/codesign --verify --strict --verbose=2 "${item}" >/dev/null
 }

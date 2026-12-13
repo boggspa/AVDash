@@ -65,6 +65,17 @@ Use `--include-external-artifacts` instead when you intentionally want to
 package an already-staged `Artifacts/External/` directory. See
 `Artifacts/README.md` for the expected layout.
 
+To ship the vendored meter and Audio Visualiser **without FireWire**, install
+XcodeGen and set `AUDIO_VISUALISER_ROOT` to the Audio Visualiser checkout, then run:
+
+```sh
+USE_VENDORED_AVCMETER=1 NOTARY_PROFILE="your-keychain-profile" \
+  Scripts/package_release_dmg.sh --clean --build-external-artifacts
+```
+
+This builds universal frameworks, keeps their Swift modules for compilation,
+and removes those development modules from the distributed app before signing.
+
 External payloads are copied by `Scripts/localise_external_artifacts.sh`, which
 verifies source signatures, preserves or reapplies per-artifact entitlements,
 and signs copied code from the deepest nested bundle outward before the main app

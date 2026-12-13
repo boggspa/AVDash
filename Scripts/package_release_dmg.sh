@@ -105,7 +105,7 @@ done
 
 plist_value() {
   local key="$1"
-  /usr/libexec/PlistBuddy -c "Print :${key}" "${REPO_ROOT}/PodcastPreview/Info.plist"
+  /usr/libexec/PlistBuddy -c "Print :${key}" "${APP_PATH}/Contents/Info.plist"
 }
 
 find_exported_app() {
@@ -379,9 +379,16 @@ build_external_artifacts
 if [[ "${SKIP_ARCHIVE}" != "1" ]]; then
   /bin/rm -rf "${ARCHIVE_PATH}" "${EXPORT_PATH}"
 
+  install_export_profiles
+  # Use the same distribution profiles for archive and export. The helpers
+  # and frameworks have no matching profile variable and sign without one.
   ARCHIVE_BUILD_SETTINGS=(
     "DEVELOPMENT_TEAM=${TEAM_ID}"
-    "CODE_SIGN_STYLE=Automatic"
+    "CODE_SIGN_STYLE=Manual"
+    "CODE_SIGN_IDENTITY=${DEVELOPER_ID_RESOLVED_IDENTITY}"
+    'PROVISIONING_PROFILE_SPECIFIER=$(AVDASH_PROFILE_$(TARGET_NAME))'
+    "AVDASH_PROFILE_PodcastPreview=${MAIN_PROFILE_NAME}"
+    "AVDASH_PROFILE_PodcastPreviewMacWidgetsExtensionExtension=${MAC_WIDGET_PROFILE_NAME}"
     "ARCHS=arm64 x86_64"
     "ONLY_ACTIVE_ARCH=NO"
   )
@@ -400,7 +407,6 @@ if [[ "${SKIP_ARCHIVE}" != "1" ]]; then
     "${ARCHIVE_BUILD_SETTINGS[@]}"
 
   echo "Exporting Developer ID app"
-  install_export_profiles
   RESOLVED_EXPORT_OPTIONS_PLIST="$(prepare_export_options_plist)"
   if ! /usr/bin/xcodebuild -exportArchive \
     -archivePath "${ARCHIVE_PATH}" \
@@ -428,9 +434,10 @@ sanitize_smappservice_helper_entitlements "${APP_PATH}"
 
 VERSION="$(plist_value CFBundleShortVersionString)"
 BUILD="$(plist_value CFBundleVersion)"
-DMG_BASENAME="${APP_NAME}-${VERSION}-${BUILD}"
+DISPLAY_NAME="$(plist_value CFBundleDisplayName)"
+DMG_BASENAME="${DISPLAY_NAME}-${VERSION}-${BUILD}"
 DMG_PATH="${BUILD_ROOT}/${DMG_BASENAME}.dmg"
-VOLUME_NAME="${APP_NAME} ${VERSION}"
+VOLUME_NAME="${DISPLAY_NAME} ${VERSION}"
 
 echo "Verifying exported app signature"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
@@ -441,7 +448,7 @@ fi
 echo "Staging DMG contents"
 /bin/rm -rf "${STAGE_PATH}" "${DMG_PATH}"
 /bin/mkdir -p "${STAGE_PATH}"
-/usr/bin/ditto "${APP_PATH}" "${STAGE_PATH}/${APP_NAME}.app"
+/usr/bin/ditto "${APP_PATH}" "${STAGE_PATH}/${DISPLAY_NAME}.app"
 /bin/ln -s /Applications "${STAGE_PATH}/Applications"
 
 echo "Creating DMG: ${DMG_PATH}"

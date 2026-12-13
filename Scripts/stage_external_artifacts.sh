@@ -8,6 +8,7 @@ CONFIGURATION="${CONFIGURATION:-Release}"
 TEAM_ID="${TEAM_ID:-8CZML8FK2D}"
 EXTERNAL_ARTIFACTS_DIR="${EXTERNAL_ARTIFACTS_DIR:-${REPO_ROOT}/Artifacts/External}"
 DEVELOPER_ID_IDENTITY="${DEVELOPER_ID_IDENTITY:-}"
+USE_VENDORED_AVCMETER="${USE_VENDORED_AVCMETER:-0}"
 SKIP_BUILD=0
 CLEAN=0
 
@@ -29,6 +30,7 @@ Environment:
   DEVELOPER_ID_IDENTITY     Developer ID Application identity hash or name.
                             If omitted, the first identity for TEAM_ID is used.
   EXTERNAL_ARTIFACTS_DIR    staging root, default: ${EXTERNAL_ARTIFACTS_DIR}
+  USE_VENDORED_AVCMETER     set to 1 to use Vendor/AVCMeterKit and omit FireWire.
   AVCMETER_ROOT             optional sibling checkout path.
   AUDIO_VISUALISER_ROOT     optional sibling checkout path.
   FIREWIRE_NET_BRIDGE_ROOT  optional sibling checkout path.
@@ -100,10 +102,14 @@ run_local_builds() {
     return 0
   fi
 
-  echo "Building local sibling artifacts (${CONFIGURATION})"
-  CONFIGURATION="${CONFIGURATION}" PROJECT_DIR="${REPO_ROOT}" "${SCRIPT_DIR}/build_avcmeterkit.sh"
+  echo "Building local artifacts (${CONFIGURATION})"
+  if [[ "${USE_VENDORED_AVCMETER}" == "1" ]]; then
+    CONFIGURATION="${CONFIGURATION}" "${SCRIPT_DIR}/build_vendored_avcmeterkit.sh"
+  else
+    CONFIGURATION="${CONFIGURATION}" PROJECT_DIR="${REPO_ROOT}" "${SCRIPT_DIR}/build_avcmeterkit.sh"
+    CONFIGURATION="${CONFIGURATION}" PROJECT_DIR="${REPO_ROOT}" "${SCRIPT_DIR}/build_firewirenetbridgekit.sh"
+  fi
   CONFIGURATION="${CONFIGURATION}" PROJECT_DIR="${REPO_ROOT}" "${SCRIPT_DIR}/build_audiovisualiserconverterkit.sh"
-  CONFIGURATION="${CONFIGURATION}" PROJECT_DIR="${REPO_ROOT}" "${SCRIPT_DIR}/build_firewirenetbridgekit.sh"
 }
 
 copy_artifact() {
@@ -133,6 +139,14 @@ stage_known_payloads() {
     "${REPO_ROOT}/.audiovisualiserkit-build/AudioVisualiserConverterKit.framework" \
     "${EXTERNAL_ARTIFACTS_DIR}/Frameworks/AudioVisualiserConverterKit.framework" \
     "AudioVisualiserConverterKit.framework"
+
+  if [[ "${USE_VENDORED_AVCMETER}" == "1" ]]; then
+    if /usr/bin/find "${EXTERNAL_ARTIFACTS_DIR}" -name 'FireWireNetBridge*' -print -quit | /usr/bin/grep -q .; then
+      echo 'FireWire artifacts remain in the staging directory. Use --clean or a fresh staging directory.' >&2
+      exit 1
+    fi
+    return 0
+  fi
 
   copy_artifact \
     "${REPO_ROOT}/.firewirenetbridge-build/FireWireNetBridgeKit.framework" \
@@ -280,15 +294,24 @@ verify_staged_payloads() {
   verify_archs_for_binary \
     "AudioVisualiserConverterKit.framework" \
     "${EXTERNAL_ARTIFACTS_DIR}/Frameworks/AudioVisualiserConverterKit.framework/Versions/A/AudioVisualiserConverterKit"
-  verify_archs_for_binary \
-    "FireWireNetBridgeKit.framework" \
-    "${EXTERNAL_ARTIFACTS_DIR}/Frameworks/FireWireNetBridgeKit.framework/Versions/A/FireWireNetBridgeKit"
-  verify_archs_for_binary \
-    "FireWireNetBridgeDriver.driver" \
-    "${EXTERNAL_ARTIFACTS_DIR}/Audio/Plug-Ins/HAL/FireWireNetBridgeDriver.driver/Contents/MacOS/FireWireNetBridgeDriver"
-  verify_archs_for_binary \
-    "FireWireNetBridgeSender" \
-    "${EXTERNAL_ARTIFACTS_DIR}/Resources/FireWireNetBridgeSender"
+  if [[ "${USE_VENDORED_AVCMETER}" == "1" ]]; then
+    local dependencies
+    dependencies="$(/usr/bin/otool -L "${EXTERNAL_ARTIFACTS_DIR}"/Frameworks/{AVCMeterKit.framework/AVCMeterKit,AudioVisualiserConverterKit.framework/AudioVisualiserConverterKit})"
+    if [[ "${dependencies}" == *FireWireNetBridge* ]]; then
+      echo 'An audio framework still links FireWireNetBridge.' >&2
+      exit 1
+    fi
+  else
+    verify_archs_for_binary \
+      "FireWireNetBridgeKit.framework" \
+      "${EXTERNAL_ARTIFACTS_DIR}/Frameworks/FireWireNetBridgeKit.framework/Versions/A/FireWireNetBridgeKit"
+    verify_archs_for_binary \
+      "FireWireNetBridgeDriver.driver" \
+      "${EXTERNAL_ARTIFACTS_DIR}/Audio/Plug-Ins/HAL/FireWireNetBridgeDriver.driver/Contents/MacOS/FireWireNetBridgeDriver"
+    verify_archs_for_binary \
+      "FireWireNetBridgeSender" \
+      "${EXTERNAL_ARTIFACTS_DIR}/Resources/FireWireNetBridgeSender"
+  fi
 
   while IFS= read -r item; do
     [[ -n "${item}" ]] || continue
