@@ -1,0 +1,29 @@
+name: AVCMeterKit
+targets:
+  AVCMeterKit:
+    type: framework
+    platform: macOS
+    deploymentTarget: '11.5'
+    sources:
+      - path: ${AVC_SOURCE_DIR}
+        excludes:
+          - project.yml
+          - AudioServerPlugIn
+          - AUChannelStripPlugin
+          # The embedded UI uses SafeFFTSpectrumProcessor and PCMInputStream directly.
+          - Stream DSP - Spectrum Analyser/FFTSpectrumProcessor.swift
+          - Stream DSP - Waveform/PCMEngine.c
+          - '**/*.h'
+          - '**/*.hpp'
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chrisizatt.AVCMeterKit
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: '1.0'
+        CURRENT_PROJECT_VERSION: '1'
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        HEADER_SEARCH_PATHS: '"${AVC_SOURCE_DIR}/**"'
+        SWIFT_VERSION: '5.0'
+        SWIFT_INSTALL_OBJC_HEADER: NO
+        SKIP_INSTALL: YES
+        CODE_SIGNING_ALLOWED: NO

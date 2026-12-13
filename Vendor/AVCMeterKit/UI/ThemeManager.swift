@@ -57,6 +57,23 @@ enum ThemeMode: Int, CaseIterable {
     case forest
     case cyber
     case candy
+
+    // MetalCapsuleShader.metal uses fixed indices, independent of saved theme IDs.
+    var meterShaderMode: Int32 {
+        switch self {
+        case .light: return 0
+        case .dark, .midnight, .blue, .ocean, .twilight: return 1
+        case .thinMaterial: return 2
+        case .liquidGlass, .poorMansGlass, .pink, .red, .orange, .yellow,
+             .rainbow, .nebula, .citrus, .sunset, .forest, .cyber, .candy: return 3
+        case .purple: return 4
+        case .mint: return 5
+        case .lavender: return 6
+        case .indigo: return 7
+        case .gray, .graphite: return 8
+        case .hollow: return 9
+        }
+    }
 }
 
 /// Represents the available visual styles for channel strips.

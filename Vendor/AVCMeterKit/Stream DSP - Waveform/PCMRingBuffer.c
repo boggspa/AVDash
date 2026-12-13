@@ -68,6 +68,20 @@ int getPCMRingBufferFillLevel(PCMRingBuffer* rb) {
     return total;
 }
 
+// Keep the newest samples when the reader stalls. Equal indices can mean
+// either a full or an empty channel, so the fill count is authoritative.
+static inline void pushSample(PCMRingBuffer *rb, int channel, float value) {
+    int index = rb->writeIndices[channel];
+    rb->buffers[channel][index] = value;
+    int next = index + 1 == rb->capacity ? 0 : index + 1;
+    rb->writeIndices[channel] = next;
+    if (rb->fillCounts[channel] == rb->capacity) {
+        rb->readIndices[channel] = next;
+    } else {
+        rb->fillCounts[channel]++;
+    }
+}
+
 // Write interleaved multi-channel PCM data into the ring buffer (frame-wise).
 void writePCMToRingBuffer(PCMRingBuffer* rb, float** pcmData, int frames) {
     if (!rb) return;
@@ -75,11 +89,7 @@ void writePCMToRingBuffer(PCMRingBuffer* rb, float** pcmData, int frames) {
     pthread_mutex_lock(&rb->lock);
     for (int i = 0; i < frames; ++i) {
         for (int ch = 0; ch < rb->channelCount; ++ch) {
-            rb->buffers[ch][rb->writeIndices[ch]] = pcmData[ch][i];
-            rb->writeIndices[ch] = (rb->writeIndices[ch] + 1) % rb->capacity;
-            if (rb->fillCounts[ch] < rb->capacity) {
-                rb->fillCounts[ch]++;
-            }
+            pushSample(rb, ch, pcmData[ch][i]);
         }
     }
     pthread_mutex_unlock(&rb->lock);
@@ -87,9 +97,12 @@ void writePCMToRingBuffer(PCMRingBuffer* rb, float** pcmData, int frames) {
 
 // Read interleaved multi-channel PCM data from the ring buffer into provided output arrays.
 int readPCMFromRingBuffer(PCMRingBuffer* rb, float** outData, int frames) {
-    if (!rb) return 0;
+    if (!rb || !outData || frames <= 0) return 0;
 
     pthread_mutex_lock(&rb->lock);
+    for (int ch = 0; ch < rb->channelCount; ++ch) {
+        if (rb->fillCounts[ch] < frames) frames = rb->fillCounts[ch];
+    }
     for (int i = 0; i < frames; ++i) {
         for (int ch = 0; ch < rb->channelCount; ++ch) {
             outData[ch][i] = rb->buffers[ch][rb->readIndices[ch]];
@@ -109,13 +122,7 @@ int readSingleChannelFromRingBuffer(PCMRingBuffer* rb, int channelIndex, float* 
 
     pthread_mutex_lock(&rb->lock);
 
-    int writeIndex = rb->writeIndices[channelIndex];
-    int readIndex = rb->readIndices[channelIndex];
-    int available = writeIndex - readIndex;
-    if (available < 0) available += rb->capacity;
-
-
-
+    int available = rb->fillCounts[channelIndex];
     int count = (frames < available) ? frames : available;
     for (int i = 0; i < count; ++i) {
         outData[i] = rb->buffers[channelIndex][rb->readIndices[channelIndex]];
@@ -137,6 +144,7 @@ void clearPCMRingBuffer(PCMRingBuffer* rb) {
     for (int ch = 0; ch < rb->channelCount; ++ch) {
         rb->readIndices[ch] = 0;
         rb->writeIndices[ch] = 0;
+        rb->fillCounts[ch] = 0;
     }
     pthread_mutex_unlock(&rb->lock);
 }
@@ -149,17 +157,10 @@ void writeSingleChannelToRingBuffer(PCMRingBuffer* rb, int channelIndex, const f
 
     pthread_mutex_lock(&rb->lock);
 
-    int writeIndex = rb->writeIndices[channelIndex];
-
     for (int i = 0; i < frameCount; ++i) {
-        rb->buffers[channelIndex][writeIndex] = samples[i * stride];
-        writeIndex = (writeIndex + 1) % rb->capacity;
-        if (rb->fillCounts[channelIndex] < rb->capacity) {
-            rb->fillCounts[channelIndex]++;
-        }
+        pushSample(rb, channelIndex, samples[i * stride]);
     }
 
-    rb->writeIndices[channelIndex] = writeIndex;
     pthread_mutex_unlock(&rb->lock);
 }
 
@@ -169,11 +170,8 @@ void writeMinMaxToRingBuffer(PCMRingBuffer* buffer, float minValue, float maxVal
 
     pthread_mutex_lock(&buffer->lock);
 
-    buffer->buffers[0][buffer->writeIndices[0]] = minValue;
-    buffer->buffers[1][buffer->writeIndices[1]] = maxValue;
-
-    buffer->writeIndices[0] = (buffer->writeIndices[0] + 1) % buffer->capacity;
-    buffer->writeIndices[1] = (buffer->writeIndices[1] + 1) % buffer->capacity;
+    pushSample(buffer, 0, minValue);
+    pushSample(buffer, 1, maxValue);
 
     pthread_mutex_unlock(&buffer->lock);
 }

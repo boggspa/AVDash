@@ -138,24 +138,23 @@ class SpectroProcessor {
         // Apply input gain reduction to prevent hot FFT magnitudes
         vDSP_vsmul(centeredBuffer, 1, [inputGain], &centeredBuffer, 1, vDSP_Length(fftSize))
 
-        var real = realBuffer
-        var imag = imagBuffer
-        var splitComplex = DSPSplitComplex(realp: &real, imagp: &imag)
-
         // Apply Hann window
         vDSP_vmul(centeredBuffer, 1, window, 1, &windowedBuffer, 1, vDSP_Length(fftSize))
 
-        windowedBuffer.withUnsafeBufferPointer { ptr in
-            ptr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: fftSize / 2) { complexPtr in
-                vDSP_ctoz(complexPtr, 1, &splitComplex, 1, vDSP_Length(fftSize / 2))
+        // Keep both split-complex buffers borrowed until the final vDSP read.
+        guard let fftSetup else { return }
+        realBuffer.withUnsafeMutableBufferPointer { real in
+            imagBuffer.withUnsafeMutableBufferPointer { imag in
+                var split = DSPSplitComplex(realp: real.baseAddress!, imagp: imag.baseAddress!)
+                windowedBuffer.withUnsafeBufferPointer { samples in
+                    samples.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: fftSize / 2) { input in
+                        vDSP_ctoz(input, 2, &split, 1, vDSP_Length(fftSize / 2))
+                    }
+                }
+                vDSP_fft_zrip(fftSetup, &split, 1, vDSP_Length(log2(Float(fftSize))), FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &magnitudesBuffer, 1, vDSP_Length(fftSize / 2))
             }
         }
-
-        // Perform FFT
-        vDSP_fft_zrip(fftSetup!, &splitComplex, 1, vDSP_Length(log2(Float(fftSize))), FFTDirection(FFT_FORWARD))
-
-        // Compute magnitudes
-        vDSP_zvmags(&splitComplex, 1, &magnitudesBuffer, 1, vDSP_Length(fftSize / 2))
 
         // Track peak magnitude for automatic gain control
         var currentPeak: Float = 0

@@ -256,21 +256,7 @@ class MetalFXSendStripView: MTKView, MTKViewDelegate {
             encoder.setFragmentBytes(&endColor, length: MemoryLayout<SIMD4<Float>>.size, index: 2)
 
             // Pass theme mode as integer to fragment shader for theme-specific rendering.
-            var themeRaw: Int32 = {
-                switch themeMode {
-                case .light: return 0
-                case .dark, .midnight: return 1
-                case .thinMaterial: return 2
-                case .liquidGlass, .poorMansGlass: return 3
-                case .purple: return 4
-                case .mint: return 5
-                case .lavender: return 6
-                case .indigo: return 7
-                case .gray: return 8
-                case .hollow: return 9
-                case .none: return -1
-                }
-            }()
+            var themeRaw = themeMode?.meterShaderMode ?? -1
             encoder.setFragmentBytes(&themeRaw, length: MemoryLayout<Int32>.size, index: 3)
 
             // Draw the capsule quad as a triangle strip.

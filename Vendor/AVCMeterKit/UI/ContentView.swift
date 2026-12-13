@@ -671,7 +671,9 @@ struct ContentView: View {
 
                                 outputDeviceListView()
                                 systemAudioListView()
+                                #if canImport(FireWireNetBridgeKit)
                                 audioServerPluginListView()
+                                #endif
                                 UtilityListView()
                                 Spacer()
                             }
@@ -1301,6 +1303,8 @@ private struct VirtualInstrumentMeteringCard: View {
             return Color.clear
         case .liquidGlass, .poorMansGlass:
             return Color(red: 0.6, green: 0.9, blue: 1.0)
+        default:
+            return meterGreenColor(for: theme)
         }
     }
 
@@ -1981,6 +1985,7 @@ private extension ContentView {
         }
     }
 
+    #if canImport(FireWireNetBridgeKit)
     // MARK: - Audio Server Plugin Section
 
     func audioServerPluginListView() -> some View {
@@ -2046,6 +2051,7 @@ private extension ContentView {
             .help(isOpen ? "Close FireWire Net Bridge" : "Open FireWire Net Bridge")
         }
     }
+    #endif
 
     /// Renders the list of all available audio input devices.
     ///
@@ -2502,14 +2508,10 @@ private extension ContentView {
                     }
                     let widestGroupCount = grouped.map(\.count).max() ?? 1
                     let cardWidth = meteringCardWidth(forVisibleChannelCount: widestGroupCount)
-ZStack(alignment: .trailing) {
-    ThemeRoundedRectangle(cornerRadius: MeteringCardLayout.cardCornerRadius, style: .continuous).themed(fill: themeManager.accentFillColor)
+                    ZStack(alignment: .trailing) {
+                        ThemeRoundedRectangle(cornerRadius: MeteringCardLayout.cardCornerRadius, style: .continuous)
+                            .themed(fill: themeManager.accentFillColor)
 
-    VStack(spacing: 0) {
-
-                                ThemeRoundedRectangle(cornerRadius: MeteringCardLayout.cardCornerRadius, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.15), lineWidth: 1)
-                            )
                         VStack(alignment: .center, spacing: MeteringCardLayout.cardContentSpacing) {
                             meteringCardHeader(
                                 title: "\(device.name):",
@@ -2675,8 +2677,9 @@ struct MeteringDeviceView: View {
             .padding(.vertical, -16)
             .frame(maxWidth: 128, alignment: .center)
 
-            ThemeRoundedRectangle(cornerRadius: 12, style: .continuous).themed()
-                .fill(themeManager.currentThemeMode == .thinMaterial ? Color.white.opacity(0.08) : Color(themeManager.accentColor))
+            ThemeRoundedRectangle(cornerRadius: 12, style: .continuous)
+                .themed(fill: themeManager.currentThemeMode == .thinMaterial ? Color.white.opacity(0.08) : Color(themeManager.accentColor),
+                        stroke: Color.primary.opacity(0.15))
                 .frame(width: CGFloat(visibleIndices.count) * 20 + 32, height: capsuleHeight * 1.45)
                 .overlay(
                     LazyVGrid(columns: columns, spacing: 12) {
@@ -2687,10 +2690,6 @@ struct MeteringDeviceView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 12)
-                )
-                .overlay(
-                    ThemeRoundedRectangle(cornerRadius: 12, style: .continuous).themed()
-                        .stroke(Color.primary.opacity(0.15), lineWidth: 1)
                 )
                 .padding(.horizontal, 4)
                 .offset(x: -18)

@@ -145,7 +145,7 @@ class MetalFXReturnStripView: MTKView, MTKViewDelegate {
             case .purple:
                 startColor = SIMD4<Float>(0.6, 0.2, 1.0, 1.0)  // vivid purple
                 endColor = SIMD4<Float>(0.3, 0.0, 0.5, 0.5)    // deep purple
-            case .dark, .none:
+            case .dark, .blue, .twilight, .ocean, .none:
                 startColor = SIMD4<Float>(0.2, 0.6, 1.0, 1.0) // blue in dark mode
                 endColor = SIMD4<Float>(0.0, 0.2, 0.4, 0.5)   // dark blue end
             case .mint:
@@ -160,13 +160,14 @@ class MetalFXReturnStripView: MTKView, MTKViewDelegate {
             case .midnight:
                 startColor = SIMD4<Float>(0.0, 0.4, 0.8, 1.0)
                 endColor = SIMD4<Float>(0.0, 0.1, 0.2, 0.5)
-            case .gray:
+            case .gray, .graphite:
                 startColor = SIMD4<Float>(0.7, 0.7, 0.7, 1.0)
                 endColor = SIMD4<Float>(0.2, 0.2, 0.2, 0.5)
             case .hollow:
                 startColor = SIMD4<Float>(0.9, 0.9, 0.9, 0.3)
                 endColor = SIMD4<Float>(0.7, 0.7, 0.9, 0.1)
-            case .liquidGlass, .poorMansGlass:
+            case .liquidGlass, .poorMansGlass, .pink, .red, .orange, .yellow,
+                 .rainbow, .nebula, .citrus, .sunset, .forest, .cyber, .candy:
                 startColor = SIMD4<Float>(0.6, 0.9, 1.0, 0.7)
                 endColor = SIMD4<Float>(0.3, 0.7, 0.9, 0.4)
             }
@@ -267,21 +268,7 @@ class MetalFXReturnStripView: MTKView, MTKViewDelegate {
             encoder.setFragmentBytes(&endColor, length: MemoryLayout<SIMD4<Float>>.size, index: 2)
 
             // Pass theme mode as integer to fragment shader for theme-specific rendering.
-            var themeRaw: Int32 = {
-                switch themeMode {
-                case .light: return 0
-                case .dark, .midnight: return 1
-                case .thinMaterial: return 2
-                case .liquidGlass, .poorMansGlass: return 3
-                case .purple: return 4
-                case .mint: return 5
-                case .lavender: return 6
-                case .indigo: return 7
-                case .gray: return 8
-                case .hollow: return 9
-                case .none: return -1
-                }
-            }()
+            var themeRaw = themeMode?.meterShaderMode ?? -1
             encoder.setFragmentBytes(&themeRaw, length: MemoryLayout<Int32>.size, index: 3)
 
             // Draw the capsule quad as a triangle strip.

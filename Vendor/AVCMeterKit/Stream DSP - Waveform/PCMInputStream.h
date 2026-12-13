@@ -26,7 +26,6 @@ typedef struct PCMInputStream {
     void (*pcmCallback)(float** samples, UInt32 numFrames, UInt32 channelCount, void* context);
     PCMRingBuffer* ringBuffer;
     float** waveformBuffer; // Per-channel waveform buffer for visualization (dynamically allocated)
-    float** sampleArrays; // Per-channel PCM buffer used in callbacks
 } PCMInputStream;
 
 

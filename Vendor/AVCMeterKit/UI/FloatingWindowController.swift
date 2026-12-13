@@ -9,7 +9,9 @@ import CoreAudio
 import SwiftUI
 import AppKit
 import Foundation
+#if canImport(FireWireNetBridgeKit)
 import FireWireNetBridgeKit
+#endif
 
 private let sharedStreamManager = MultiDeviceStreamManager.shared
 
@@ -141,7 +143,9 @@ class FloatingWindowController: ObservableObject {
     var physicalModelWindow: NSPanel?
     var samplerWindow: NSPanel?
     var globalChannelWindow: NSPanel?
+    #if canImport(FireWireNetBridgeKit)
     var fireWireNetBridgeWindow: NSPanel?
+    #endif
     private var floatingMeterWindows: [String: NSPanel] = [:]
     private var closeObservers: [ObjectIdentifier: PanelCloseObserver] = [:]
     private var pinAccessoryControllers: [ObjectIdentifier: PanelPinAccessoryController] = [:]
@@ -1420,6 +1424,7 @@ class FloatingWindowController: ObservableObject {
         globalChannelWindow = nil
     }
 
+    #if canImport(FireWireNetBridgeKit)
     // MARK: - FireWire Net Bridge Window
 
     func showFireWireNetBridgeWindow() {
@@ -1460,6 +1465,7 @@ class FloatingWindowController: ObservableObject {
         fireWireNetBridgeWindow?.close()
         fireWireNetBridgeWindow = nil
     }
+    #endif
 }
 
 // MARK: - Hoverable Floating Meter View (iPhone Mirroring-style hover chrome)

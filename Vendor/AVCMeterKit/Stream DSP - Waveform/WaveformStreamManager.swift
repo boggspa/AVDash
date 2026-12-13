@@ -191,7 +191,7 @@ class WaveformStreamManager: ObservableObject {
         guard let context = context else { return }
         let contextObj = Unmanaged<PCMContext>.fromOpaque(context).takeUnretainedValue()
         guard let state = contextObj.state else { return }
-        guard let pcm = pcm else { return }
+        guard let pcm = pcm, contextObj.channelIndex >= 0, Int(contextObj.channelIndex) < Int(numChannels) else { return }
         guard let channelPtr = pcm[Int(contextObj.channelIndex)] else { return }
         writeSingleChannelToRingBuffer(
             state.buffer,
@@ -216,28 +216,17 @@ class WaveformStreamManager: ObservableObject {
         )
         var dataSize: UInt32 = 0
         var status = AudioObjectGetPropertyDataSize(deviceID, &propertyAddress, 0, nil, &dataSize)
-        guard status == noErr else { return 1 }
+        guard status == noErr, dataSize >= MemoryLayout<AudioBufferList>.size else { return 1 }
 
-        let bufferListPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(dataSize), alignment: 1)
+        let bufferListPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(dataSize), alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { bufferListPtr.deallocate() }
 
         status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nil, &dataSize, bufferListPtr)
         guard status == noErr else { return 1 }
 
         let bufferList = bufferListPtr.assumingMemoryBound(to: AudioBufferList.self)
-        let buffers = UnsafeBufferPointer(start: &bufferList.pointee, count: 1)
-
-        var channelCount = 0
-        let mBuffers = buffers[0].mNumberBuffers
-        let bufferPtr = UnsafeBufferPointer<AudioBuffer>(
-            start: withUnsafePointer(to: &bufferList.pointee.mBuffers) {
-                UnsafeRawPointer($0).assumingMemoryBound(to: AudioBuffer.self)
-            },
-            count: Int(mBuffers)
-        )
-        for buffer in bufferPtr {
-            channelCount += Int(buffer.mNumberChannels)
-        }
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+        let channelCount = buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
         return max(channelCount, 1)
     }
 

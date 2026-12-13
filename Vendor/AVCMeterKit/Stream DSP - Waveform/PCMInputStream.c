@@ -13,7 +13,7 @@
 // Feeds waveform buffers and ring buffers for downstream use (e.g., metering and waveform display).
 
 #define MAX_CHANNELS 64
-extern float* sampleArrays[MAX_CHANNELS];
+#define WAVEFORM_FRAMES 2048
 
 static void PCMInputStream_FreeBuffers(PCMInputStream* stream) {
     if (!stream) return;
@@ -34,16 +34,6 @@ static void PCMInputStream_FreeBuffers(PCMInputStream* stream) {
         stream->waveformBuffer = NULL;
     }
 
-    if (stream->sampleArrays) {
-        for (int i = 0; i < MAX_CHANNELS; ++i) {
-            if (stream->sampleArrays[i]) {
-                free(stream->sampleArrays[i]);
-                stream->sampleArrays[i] = NULL;
-            }
-        }
-        free(stream->sampleArrays);
-        stream->sampleArrays = NULL;
-    }
 }
 
 static OSStatus PCMIOProc(AudioDeviceID inDevice,
@@ -55,88 +45,55 @@ static OSStatus PCMIOProc(AudioDeviceID inDevice,
                           void* inClientData)
 {
     PCMInputStream* stream = (PCMInputStream*)inClientData;
-    if (!stream || !inInputData) return noErr;
+    if (!stream || !inInputData || !inInputData->mNumberBuffers) return noErr;
 
-    UInt32 numFrames = inInputData->mBuffers[0].mDataByteSize / stream->streamFormat.mBytesPerFrame;
-    UInt32 channelCount = stream->streamFormat.mChannelsPerFrame;
-    if (inInputData->mBuffers[0].mDataByteSize == 0 || channelCount > MAX_CHANNELS) return noErr;
+    // HAL may deliver interleaved or planar Float32 buffers. Check every plane
+    // before reading it, including callbacks during device reconfiguration.
+    UInt32 channelCount = 0;
+    UInt32 numFrames = UINT32_MAX;
+    for (UInt32 i = 0; i < inInputData->mNumberBuffers; ++i) {
+        const AudioBuffer* buffer = &inInputData->mBuffers[i];
+        UInt32 channels = buffer->mNumberChannels;
+        if (!buffer->mData || !channels || channels > MAX_CHANNELS - channelCount) return noErr;
+        channelCount += channels;
+        UInt32 frames = buffer->mDataByteSize / (sizeof(float) * channels);
+        if (frames < numFrames) numFrames = frames;
+    }
+    if (!numFrames) return noErr;
 
-    float* interleaved = (float*)inInputData->mBuffers[0].mData;
     float peaks[MAX_CHANNELS] = {0};
     float sums[MAX_CHANNELS] = {0};
-
-    // Process incoming interleaved audio and deinterleave into per-channel format
-    // Compute RMS and peak values for each channel
-    float* samplePtr = interleaved;
-    for (UInt32 frame = 0; frame < numFrames; ++frame) {
-        for (UInt32 ch = 0; ch < channelCount; ++ch) {
-            float sample = *samplePtr++;
-            float absSample = fabsf(sample);
-            peaks[ch] = fmaxf(peaks[ch], absSample);
-            sums[ch] += sample * sample;
+    // Reuse the preallocated channel storage even for large HAL quanta. The
+    // receiver consumes each chunk synchronously before these arrays are reused.
+    for (UInt32 offset = 0; offset < numFrames; offset += WAVEFORM_FRAMES) {
+        UInt32 count = numFrames - offset;
+        if (count > WAVEFORM_FRAMES) count = WAVEFORM_FRAMES;
+        UInt32 ch = 0;
+        for (UInt32 i = 0; i < inInputData->mNumberBuffers; ++i) {
+            const AudioBuffer* buffer = &inInputData->mBuffers[i];
+            UInt32 stride = buffer->mNumberChannels;
+            const float* input = (const float*)buffer->mData + offset * stride;
+            for (UInt32 lane = 0; lane < stride; ++lane, ++ch) {
+                float* output = stream->waveformBuffer[ch];
+                for (UInt32 frame = 0; frame < count; ++frame) {
+                    float sample = input[frame * stride + lane];
+                    output[frame] = sample;
+                    peaks[ch] = fmaxf(peaks[ch], fabsf(sample));
+                    sums[ch] += sample * sample;
+                }
+                writeSingleChannelToRingBuffer(stream->ringBuffer, ch, output, count, 1);
+            }
+        }
+        if (stream->pcmCallback) {
+            stream->pcmCallback(stream->waveformBuffer, count, channelCount, stream->callbackContext);
         }
     }
-
-    float invFrames = 1.0f / (float)numFrames;
     pthread_mutex_lock(&stream->lock);
     for (UInt32 ch = 0; ch < channelCount; ++ch) {
         stream->peak[ch] = peaks[ch];
-        stream->rms[ch] = sqrtf(sums[ch] * invFrames);
-    }
-    // Write per-channel samples to shared ring buffer (used by waveform pipeline)
-    if (stream->ringBuffer) {
-        bool silent = true;
-        for (UInt32 i = 0; i < numFrames * channelCount; ++i) {
-            if (fabsf(interleaved[i]) > 1e-6f) {
-                silent = false;
-                break;
-            }
-        }
-
-        // Deinterleave and write each channel's samples to the ring buffer
-        float* channelSamples = malloc(sizeof(float) * numFrames);
-        for (UInt32 ch = 0; ch < channelCount; ++ch) {
-            for (UInt32 frame = 0; frame < numFrames; ++frame) {
-                channelSamples[frame] = interleaved[frame * channelCount + ch];
-            }
-            writeSingleChannelToRingBuffer(
-                stream->ringBuffer,
-                ch,
-                channelSamples,
-                numFrames,
-                1 // Non-interleaved
-            );
-            if (stream->waveformBuffer) {
-                memcpy(stream->waveformBuffer[ch], channelSamples, sizeof(float) * numFrames);
-            }
-        }
-        free(channelSamples);
-    }
-    if (stream->pcmCallback) {
-        // Copy deinterleaved audio into temporary buffers for callback (used by Swift metering manager)
-        for (UInt32 ch = 0; ch < channelCount; ++ch) {
-            if (!stream->sampleArrays[ch]) {
-                stream->sampleArrays[ch] = malloc(sizeof(float) * numFrames);
-            }
-        }
-
-        for (UInt32 frame = 0; frame < numFrames; ++frame) {
-            for (UInt32 ch = 0; ch < channelCount; ++ch) {
-                stream->sampleArrays[ch][frame] = interleaved[frame * channelCount + ch];
-            }
-        }
-
-        // Call Swift-side callback with extracted per-channel data
-        stream->pcmCallback(stream->sampleArrays, numFrames, channelCount, stream->callbackContext);
-
-        for (UInt32 ch = 0; ch < channelCount; ++ch) {
-            free(stream->sampleArrays[ch]);
-            stream->sampleArrays[ch] = NULL;
-        }
+        stream->rms[ch] = sqrtf(sums[ch] / (float)numFrames);
     }
     pthread_mutex_unlock(&stream->lock);
-
-    // fprintf(stderr, "[PCMIOProc] Completed callback for device %u with %u frames and %u channels\n", inDevice, numFrames, channelCount);
 
     return noErr;
 }
@@ -168,7 +125,7 @@ PCMInputStream* createPCMInputStream(AudioDeviceID deviceID,
     memset(stream->waveformBuffer, 0, sizeof(float*) * MAX_CHANNELS);
 
     for (int i = 0; i < MAX_CHANNELS; ++i) {
-        stream->waveformBuffer[i] = (float*)malloc(sizeof(float) * 2048);
+        stream->waveformBuffer[i] = (float*)malloc(sizeof(float) * WAVEFORM_FRAMES);
         if (!stream->waveformBuffer[i]) {
             // fprintf(stderr, "[createPCMInputStream] Failed to allocate waveformBuffer[%d]\n", i);
             PCMInputStream_FreeBuffers(stream);
@@ -176,25 +133,20 @@ PCMInputStream* createPCMInputStream(AudioDeviceID deviceID,
             free(stream);
             return NULL;
         }
-        memset(stream->waveformBuffer[i], 0, sizeof(float) * 2048);
+        memset(stream->waveformBuffer[i], 0, sizeof(float) * WAVEFORM_FRAMES);
     }
 
-    // Allocate sample arrays (used in callback)
-    stream->sampleArrays = (float**)malloc(sizeof(float*) * MAX_CHANNELS);
-    if (!stream->sampleArrays) {
-        // fprintf(stderr, "[createPCMInputStream] Failed to allocate sampleArrays\n");
+    // Fetch stream format for input device
+    UInt32 size = sizeof(stream->streamFormat);
+    if (AudioDeviceGetProperty(deviceID, 0, true, kAudioDevicePropertyStreamFormat, &size, &stream->streamFormat) != noErr ||
+        stream->streamFormat.mFormatID != kAudioFormatLinearPCM ||
+        !(stream->streamFormat.mFormatFlags & kAudioFormatFlagIsFloat) ||
+        stream->streamFormat.mBitsPerChannel != 32) {
         PCMInputStream_FreeBuffers(stream);
         pthread_mutex_destroy(&stream->lock);
         free(stream);
         return NULL;
     }
-    for (int i = 0; i < MAX_CHANNELS; ++i) {
-        stream->sampleArrays[i] = NULL;
-    }
-
-    // Fetch stream format for input device
-    UInt32 size = sizeof(stream->streamFormat);
-    AudioDeviceGetProperty(deviceID, 0, true, kAudioDevicePropertyStreamFormat, &size, &stream->streamFormat);
 
     // Create ring buffer for persistent per-channel samples
     stream->ringBuffer = createPCMRingBuffer(4096, stream->streamFormat.mChannelsPerFrame);
