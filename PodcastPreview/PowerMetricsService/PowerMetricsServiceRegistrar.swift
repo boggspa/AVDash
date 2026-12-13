@@ -11,7 +11,6 @@ import os.log
 
 public final class PowerMetricsServiceRegistrar {
     private static let modernHelperStartupRetryDelays: [TimeInterval] = [0.0, 0.25, 0.75, 1.5, 3.0]
-    private static let modernHelperStartupTimeout: TimeInterval = 7.0
     private static let legacyHelperStartupRetryDelays: [TimeInterval] = [0.0, 0.25, 0.75, 1.5, 3.0]
     private static let legacyHelperStartupTimeout: TimeInterval = 7.0
 
@@ -212,19 +211,31 @@ public final class PowerMetricsServiceRegistrar {
         _ service: SMAppService,
         completion: @escaping (Result<Void, PowerMetricsClientError>) -> Void
     ) {
-        pingDaemon { [weak self] isReachable in
-            guard let self else { return }
-
-            if isReachable {
-                self.logger.debug("PowerMetricsService daemon responded to ping")
-                self.logToConsole("PowerMetricsService daemon responded to ping")
-                completion(.success(()))
+        // A healthy process may still be the previous app's daemon. Retain the
+        // short-lived registrar and its client until the asynchronous reply.
+        let client = PowerMetricsServiceClient()
+        client.fetchHealth { [self, client] health in
+            if let health {
+                client.invalidate()
+                if health.requiresHelperUpdate {
+                    logger.info("Updating the registered power helper to support sample identity")
+                    refreshModernDaemon(service, completion: completion)
+                } else {
+                    completion(.success(()))
+                }
                 return
             }
 
-            self.logger.warning("Enabled PowerMetricsService daemon is unreachable, refreshing registration")
-            self.logToConsole("Enabled PowerMetricsService daemon is unreachable, refreshing registration", level: "WARN")
-            self.refreshModernDaemon(service, completion: completion)
+            // A single delayed health reply is insufficient evidence of a stall.
+            client.ping { [self, client] reachable in
+                client.invalidate()
+                if reachable {
+                    completion(.success(()))
+                } else {
+                    logger.warning("Power helper failed health and ping checks, refreshing registration")
+                    refreshModernDaemon(service, completion: completion)
+                }
+            }
         }
     }
 
@@ -255,165 +266,30 @@ public final class PowerMetricsServiceRegistrar {
     }
 
     private func verifyModernDaemonReachability(
+        attempt: Int = 0,
         completion: @escaping (Result<Void, PowerMetricsClientError>) -> Void
     ) {
-        DispatchQueue.global(qos: .utility).async {
-            for delay in Self.modernHelperStartupRetryDelays {
-                if delay > 0 {
-                    Thread.sleep(forTimeInterval: delay)
-                }
-
-                let client = PowerMetricsServiceClient()
-                defer { client.invalidate() }
-
-                let semaphore = DispatchSemaphore(value: 0)
-                var didRespond = false
-                var sampleWasUsable = false
-
-                client.ping { isReachable in
-                    didRespond = isReachable
-                    semaphore.signal()
-                }
-
-                guard semaphore.wait(timeout: .now() + Self.modernHelperStartupTimeout) == .success,
-                      didRespond else {
-                    continue
-                }
-
-                let sampleSemaphore = DispatchSemaphore(value: 0)
-                client.fetchPowerMetricsSample { sampleData in
-                    if let sampleData {
-                        sampleWasUsable = Self.hasUsablePowerMetricsPayload(sampleData)
-                    }
-                    sampleSemaphore.signal()
-                }
-                _ = sampleSemaphore.wait(timeout: .now() + Self.modernHelperStartupTimeout)
-
-                if sampleWasUsable {
-                    self.logger.debug("PowerMetricsService daemon produced a usable sample after registration")
-                } else {
-                    self.logger.warning("PowerMetricsService daemon is reachable but did not produce a usable sample during registration verification")
-                }
-                completion(.success(()))
-                return
-            }
-
-            self.logger.error("PowerMetricsService daemon did not become reachable after registration")
+        // Registration probes never take a power sample. Startup can briefly
+        // route through the previous process while launchd replaces it.
+        guard attempt < Self.modernHelperStartupRetryDelays.count else {
+            logger.error("Updated power helper did not become reachable after registration")
             completion(.failure(.connectionFailed))
-        }
-    }
-
-    private static func hasUsablePowerMetricsPayload(_ data: Data) -> Bool {
-        guard let root = try? PropertyListSerialization.propertyList(
-            from: data.trimmingTrailingNULBytes(),
-            options: [],
-            format: nil
-        ) as? [String: Any] else {
-            return false
-        }
-
-        let processor = root["processor"] as? [String: Any] ?? [:]
-        let gpu = root["gpu"] as? [String: Any] ?? [:]
-        let positiveNumericKeys = [
-            processor["cpu_power"],
-            processor["gpu_power"],
-            processor["ane_power"],
-            processor["combined_power"],
-            processor["package_watts"],
-            gpu["freq_hz"]
-        ]
-
-        if positiveNumericKeys.contains(where: { numericValue($0).map { $0.isFinite && $0 > 0 } ?? false }) {
-            return true
-        }
-
-        if let values = processor["per_core_frequencies_hz"] as? [Double],
-           values.contains(where: { $0.isFinite && $0 > 0 }) {
-            return true
-        }
-        if let values = processor["per_core_frequencies_hz"] as? [NSNumber],
-           values.contains(where: { $0.doubleValue.isFinite && $0.doubleValue > 0 }) {
-            return true
-        }
-
-        return hasPositiveNestedFrequency(in: processor["clusters"])
-            || hasPositiveNestedFrequency(in: processor["packages"])
-    }
-
-    private static func hasPositiveNestedFrequency(in value: Any?) -> Bool {
-        if let dictionaries = value as? [[String: Any]] {
-            for dictionary in dictionaries {
-                if let freq = numericValue(dictionary["freq_hz"]),
-                   freq.isFinite,
-                   freq > 0 {
-                    return true
-                }
-                if hasPositiveNestedFrequency(in: dictionary["cpus"])
-                    || hasPositiveNestedFrequency(in: dictionary["cores"]) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private static func numericValue(_ value: Any?) -> Double? {
-        if let value = value as? Double {
-            return value
-        }
-        if let value = value as? NSNumber {
-            return value.doubleValue
-        }
-        return nil
-    }
-
-    @available(macOS 13.0, *)
-    private func pingDaemon(timeout: TimeInterval = 1.5, completion: @escaping (Bool) -> Void) {
-        let connection = NSXPCConnection(
-            machServiceName: PowerMetricsServiceConstants.modernMachServiceName,
-            options: .privileged
-        )
-        connection.remoteObjectInterface = NSXPCInterface(with: PowerMetricsXPCProtocol.self)
-
-        let stateQueue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.PowerMetricsServiceRegistrar.ping")
-        var finished = false
-
-        func finish(_ result: Bool) {
-            stateQueue.sync {
-                guard !finished else { return }
-                finished = true
-                connection.invalidationHandler = nil
-                connection.interruptionHandler = nil
-                connection.invalidate()
-                completion(result)
-            }
-        }
-
-        connection.invalidationHandler = {
-            finish(false)
-        }
-        connection.interruptionHandler = {
-            finish(false)
-        }
-
-        connection.resume()
-
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            finish(false)
-        }) as? PowerMetricsXPCProtocol else {
-            finish(false)
             return
         }
-
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
-            finish(false)
-        }
-
-        proxy.ping { response in
-            finish(response == "pong")
+        let delay = Self.modernHelperStartupRetryDelays[attempt]
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            let client = PowerMetricsServiceClient()
+            client.fetchHealth { [self, client] health in
+                client.invalidate()
+                if let health, !health.requiresHelperUpdate {
+                    completion(.success(()))
+                } else {
+                    self.verifyModernDaemonReachability(attempt: attempt + 1, completion: completion)
+                }
+            }
         }
     }
-    
+
     // MARK: - Legacy Registration (macOS 11-12)
     
     private func registerWithSMJobBless(
@@ -542,16 +418,5 @@ public final class PowerMetricsServiceRegistrar {
         }
 
         return false
-    }
-}
-
-private extension Data {
-    func trimmingTrailingNULBytes() -> Data {
-        var endIndex = count
-        while endIndex > 0, self[endIndex - 1] == 0 {
-            endIndex -= 1
-        }
-        guard endIndex < count else { return self }
-        return Data(prefix(endIndex))
     }
 }

@@ -153,6 +153,19 @@ private func runPowerMetricsHardeningTests() throws {
     replacement.proxy.pingReply?("pong")
     replacement.proxy.sendError()
     let snapshot = PowerMetricsHealthSnapshot(isSampling: true)
+    let encodedSnapshot = try PropertyListEncoder().encode(snapshot)
+    var fields = try PropertyListSerialization.propertyList(from: encodedSnapshot, format: nil) as! [String: Any]
+    func decodeHealth() throws -> PowerMetricsHealthSnapshot {
+        let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
+        return try PropertyListDecoder().decode(PowerMetricsHealthSnapshot.self, from: data)
+    }
+    try require(!snapshot.requiresHelperUpdate, "A current, busy helper must remain registered")
+    fields.removeValue(forKey: "helperRevision")
+    let legacy = try decodeHealth()
+    try require(legacy.isSampling && legacy.requiresHelperUpdate, "A reachable pre-revision daemon needs an upgrade")
+    fields["helperRevision"] = PowerMetricsHealthSnapshot.currentHelperRevision + 1
+    let newer = try decodeHealth()
+    try require(!newer.requiresHelperUpdate, "Do not downgrade a newer daemon")
     var health = [PowerMetricsHealthSnapshot?]()
     app.fetchHealth { health.append($0) }
     replacement.proxy.reply?(try PropertyListEncoder().encode(snapshot))
@@ -208,6 +221,7 @@ private func runPowerMetricsHardeningTests() throws {
     for run in 1...3 {
         if run > 1 { Thread.sleep(forTimeInterval: 4.55) }
         let prior = try health()
+        try require(!prior.requiresHelperUpdate, "Live daemon must advertise its revision before and after sampling")
         let done = DispatchGroup()
         var replies = [Data?]()
         for _ in 0..<32 {

@@ -6,6 +6,14 @@
 import Foundation
 
 public struct PowerMetricsHealthSnapshot: Codable, Equatable, Sendable {
+    // Advance when a running helper must be replaced to supply new behavior.
+    // Pre-revision helpers omit the key, which decodes as nil.
+    public static let currentHelperRevision = 1
+    public let helperRevision: Int?
+    public var requiresHelperUpdate: Bool {
+        (helperRevision ?? 0) < Self.currentHelperRevision
+    }
+
     public var isSampling: Bool
     public var lastSampleDate: Date?
     public var lastUsableSampleDate: Date?
@@ -27,6 +35,7 @@ public struct PowerMetricsHealthSnapshot: Codable, Equatable, Sendable {
         lastStderrSuffix: String? = nil,
         lastPayloadTopLevelKeys: [String] = []
     ) {
+        self.helperRevision = Self.currentHelperRevision
         self.isSampling = isSampling
         self.lastSampleDate = lastSampleDate
         self.lastUsableSampleDate = lastUsableSampleDate
