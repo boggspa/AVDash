@@ -8,9 +8,9 @@ import Security
 final class ServiceDelegate: NSObject, NSXPCListenerDelegate {
     private static let allowedClientRequirement = XPCClientRequirement(
         teamID: "8CZML8FK2D",
-        bundleIdentifiers: [
+        signingIdentifiers: [
             "com.chrisizatt.PodcastPreview",
-            "com.chrisizatt.PodcastPreview.HardwareAgent",
+            "PodcastPreviewHardwareAgent",
             "com.chrisizatt.PodcastPreview.HardwareJobBless"
         ]
     )
@@ -36,8 +36,8 @@ final class ServiceDelegate: NSObject, NSXPCListenerDelegate {
 private struct XPCClientRequirement {
     private let requirement: SecRequirement
 
-    init(teamID: String, bundleIdentifiers: [String]) {
-        let identifierClauses = bundleIdentifiers
+    init(teamID: String, signingIdentifiers: [String]) {
+        let identifierClauses = signingIdentifiers
             .map { "identifier \"\($0)\"" }
             .joined(separator: " or ")
         let requirementString = """

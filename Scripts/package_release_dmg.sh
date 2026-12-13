@@ -189,7 +189,7 @@ sanitize_smappservice_helper_entitlements() {
   local directory="${app_path}/Contents/Library/LaunchServices"
 
   echo "Removing provisioning-profile entitlements from SMAppService daemon tools"
-  codesign_item_with_empty_entitlements "${directory}/PodcastPreviewHardwareAgent" "${MAIN_BUNDLE_ID}.HardwareAgent"
+  codesign_item_with_empty_entitlements "${directory}/PodcastPreviewHardwareAgent" "PodcastPreviewHardwareAgent"
   codesign_item_with_empty_entitlements "${directory}/${MAIN_BUNDLE_ID}.PowerMetricsService" "${MAIN_BUNDLE_ID}.PowerMetricsService"
 
   echo "Refreshing main app signature after helper re-signing"

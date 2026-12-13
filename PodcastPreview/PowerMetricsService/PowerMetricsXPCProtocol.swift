@@ -8,7 +8,7 @@ import Foundation
 public struct PowerMetricsHealthSnapshot: Codable, Equatable, Sendable {
     // Advance when a running helper must be replaced to supply new behavior.
     // Pre-revision helpers omit the key, which decodes as nil.
-    public static let currentHelperRevision = 2
+    public static let currentHelperRevision = 3
     public let helperRevision: Int?
     public var requiresHelperUpdate: Bool {
         (helperRevision ?? 0) < Self.currentHelperRevision
