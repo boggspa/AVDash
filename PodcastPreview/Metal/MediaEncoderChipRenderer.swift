@@ -29,7 +29,7 @@ final class MediaEncoderGPUStats: ObservableObject {
     }
 }
 
-struct MediaEncoderChipMetalView: NSViewRepresentable {
+struct MediaEncoderChipMetalView: NSViewRepresentable, Equatable {
     let activityState: MediaEngineStatsSampler.ActivityState
     let activityValue: Float
     let cornerRadius: CGFloat
@@ -45,10 +45,9 @@ struct MediaEncoderChipMetalView: NSViewRepresentable {
         view.wantsLayer = true
         view.layer?.isOpaque = false
         view.layer?.backgroundColor = NSColor.clear.cgColor
-        view.framebufferOnly = false
-        view.isPaused = false
-        view.enableSetNeedsDisplay = false
-        view.preferredFramesPerSecond = 30
+        view.framebufferOnly = true
+        view.isPaused = true
+        view.enableSetNeedsDisplay = true
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         view.colorPixelFormat = .bgra8Unorm
         if let metalLayer = view.layer as? CAMetalLayer {
@@ -57,26 +56,24 @@ struct MediaEncoderChipMetalView: NSViewRepresentable {
         }
 
         context.coordinator.attach(to: view)
-        context.coordinator.renderer?.update(
-            activityState: activityState,
-            activityValue: activityValue,
-            cornerRadius: Float(cornerRadius),
-            symbolName: symbolName
-        )
         return view
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
+        guard context.coordinator.previous != self else { return }
+        context.coordinator.previous = self
         context.coordinator.renderer?.update(
             activityState: activityState,
             activityValue: activityValue,
             cornerRadius: Float(cornerRadius),
             symbolName: symbolName
         )
+        nsView.needsDisplay = true
     }
 
     final class Coordinator {
         fileprivate var renderer: MediaEncoderChipRenderer?
+        var previous: MediaEncoderChipMetalView?
 
         func attach(to view: MTKView) {
             guard renderer == nil else {

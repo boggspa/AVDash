@@ -271,7 +271,9 @@ final class AppSupportProcessMonitor: ObservableObject {
         if hardwareAgentUsesPrivilegedRegistration {
             parts.append("If the stream stays stale long enough, the app will try to refresh the helper automatically before you need to repair it manually.")
         }
-        parts.append("The FireWireNetBridge driver installs into /Library/Audio/Plug-Ins/HAL and enables network audio bridging between Macs.")
+        if Self.isBundledAudioDriverAvailable() {
+            parts.append("The FireWireNetBridge driver installs into /Library/Audio/Plug-Ins/HAL and enables network audio bridging between Macs.")
+        }
         parts.append("The PodcastPreview virtual camera installs into /Library/CoreMediaIO/Plug-Ins/DAL when a bundled payload is present.")
         return parts.joined(separator: " ")
     }
@@ -299,7 +301,9 @@ final class AppSupportProcessMonitor: ObservableObject {
         lines.append("Virtual Camera Driver install copies the bundled DAL payload into /Library/CoreMediaIO/Plug-Ins/DAL and refreshes camera assistant services so camera clients can rediscover it.")
 
         lines.append("Unknown can mean missing registration, user approval still pending, or an unsupported OS/service path.")
-        lines.append("The FireWireNetBridge driver enables transmitting and receiving audio over the network. Install copies the bundled HAL driver and restarts coreaudiod so the system can discover the FireWireNetBridge device.")
+        if Self.isBundledAudioDriverAvailable() {
+            lines.append("The FireWireNetBridge driver enables transmitting and receiving audio over the network. Install copies the bundled HAL driver and restarts coreaudiod so the system can discover the FireWireNetBridge device.")
+        }
         return lines
     }
 
@@ -377,7 +381,7 @@ final class AppSupportProcessMonitor: ObservableObject {
             self.hardwareHistoryMigrationAssessment = migrationAssessment
         }
 
-        if shouldAutomaticallyRepairHardwareAgent(
+        if !context.hardwareAgentReachable, shouldAutomaticallyRepairHardwareAgent(
             now: now,
             hardwareEvidenceFresh: hardwareEvidenceFresh,
             hardwareAgentRegistrationState: hardwareAgentRegistrationState
@@ -463,7 +467,7 @@ final class AppSupportProcessMonitor: ObservableObject {
             return
         }
 
-        if health.sampleState == .usableSample {
+        if health.isXPCReachable {
             powerMetricsDegradedStartDate = nil
             powerMetricsAutoRepairAttemptedForCurrentStall = false
             return
@@ -1022,14 +1026,16 @@ final class AppSupportProcessMonitor: ObservableObject {
             )
         )
 
-        items.append(
-            ServiceDescriptor(
-                id: "audio-driver",
-                name: "FireWire Audio Driver",
-                executableNames: [],
-                kind: .audioDriver
+        if Self.isBundledAudioDriverAvailable() || FileManager.default.fileExists(atPath: AudioRoutingServiceConstants.installedDriverPath) {
+            items.append(
+                ServiceDescriptor(
+                    id: "audio-driver",
+                    name: "FireWire Audio Driver",
+                    executableNames: [],
+                    kind: .audioDriver
+                )
             )
-        )
+        }
 
         items.append(
             ServiceDescriptor(
@@ -1196,7 +1202,7 @@ final class AppSupportProcessMonitor: ObservableObject {
             case .idle:
                 switch context?.powerMetricsHealth.sampleState {
                 case .respondedWithoutUsableSample:
-                    lines.append("The helper responded, but the returned sample did not decode into usable power or per-core frequency readings.")
+                    lines.append("The helper is reachable and has no recent usable power or frequency readings.")
                 default:
                     lines.append("The helper is registered but has not responded to a recent health check.")
                 }
@@ -1593,12 +1599,15 @@ final class AppSupportProcessMonitor: ObservableObject {
 
         if healthSemaphore.wait(timeout: .now() + min(2.0, timeout)) == .timedOut {
             powerClient.invalidate()
+            return .unavailable
         }
 
         let sampleState: PowerMetricsHealth.SampleState
-        if helperSnapshot?.lastUsableSampleDate != nil {
+        if let sample = helperSnapshot?.lastUsableSampleDate,
+           helperSnapshot?.consecutiveFailureCount == 0,
+           Date().timeIntervalSince(sample) <= max(samplingInterval, hardwareDataFreshnessWindow) {
             sampleState = .usableSample
-        } else if helperSnapshot?.lastSampleDate != nil {
+        } else if helperSnapshot != nil {
             sampleState = .respondedWithoutUsableSample
         } else {
             sampleState = .unavailable

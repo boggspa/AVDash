@@ -24,12 +24,10 @@ final class HardwareGraphsRenderer: NSObject, MTKViewDelegate {
         var _pad: Float
     }
 
-    private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
 
-    private var vertexBuffer: MTLBuffer?
-    private var vertexBufferCapacity: Int = 0
+    private let buffers = HardwareVertexBuffers()
     private let stateLock = NSLock()
     private var lockedValues: [Float] = []
     private var lockedLineColor: SIMD4<Float> = SIMD4<Float>(0.25, 0.55, 1.0, 1.0)
@@ -67,7 +65,6 @@ final class HardwareGraphsRenderer: NSObject, MTKViewDelegate {
             return nil
         }
 
-        self.device = device
         self.commandQueue = queue
         self.pipelineState = pipelineState
 
@@ -122,65 +119,33 @@ final class HardwareGraphsRenderer: NSObject, MTKViewDelegate {
                 smoothingAlpha: lockedSmoothingAlpha
             )
         }
-        let fillVerts = buildFillVertices(
-            values: renderState.values,
-            lineColor: renderState.lineColor,
-            smoothingAlpha: renderState.smoothingAlpha
-        )
-        let lineVerts = buildLineVertices(
-            values: renderState.values,
-            lineColor: renderState.lineColor,
-            smoothingAlpha: renderState.smoothingAlpha
-        )
-
-        guard !fillVerts.isEmpty, !lineVerts.isEmpty else {
+        let count = renderState.values.count
+        let fillCount = 2 * count
+        guard count > 1,
+              let vertexBuffer = buffers.acquire(for: commandBuffer, length: 3 * count * MemoryLayout<Vertex>.stride) else {
             encoder.endEncoding()
             commandBuffer.present(drawable)
             commandBuffer.commit()
             return
         }
 
-        let fillBytes = fillVerts.count * MemoryLayout<Vertex>.stride
-        let lineBytes = lineVerts.count * MemoryLayout<Vertex>.stride
-        let totalBytes = fillBytes + lineBytes
-
-        // Only reallocate buffer if we need more capacity (with 20% headroom to reduce reallocations)
-        if vertexBuffer == nil || vertexBufferCapacity < totalBytes {
-            let newCapacity = max(totalBytes, totalBytes + (totalBytes / 5))
-            guard let newBuffer = device.makeBuffer(length: newCapacity, options: .storageModeShared) else {
-                encoder.endEncoding()
-                commandBuffer.present(drawable)
-                commandBuffer.commit()
-                return
-            }
-            vertexBuffer = newBuffer
-            vertexBufferCapacity = newBuffer.length
+        let vertices = vertexBuffer.contents().bindMemory(to: Vertex.self, capacity: 3 * count)
+        var fill = renderState.lineColor
+        fill.w = 0.18
+        var level = renderState.values[0]
+        let alpha = count > 2 ? renderState.smoothingAlpha : 1
+        for index in renderState.values.indices {
+            if index > 0 { level = alpha * renderState.values[index] + (1 - alpha) * level }
+            let position = -1 + 2 * Float(index) / Float(count - 1)
+            let peak = SIMD2<Float>(position, -1 + 2 * level)
+            vertices[2 * index] = Vertex(position: SIMD2(position, -1), color: fill, uv: .zero, level: level, _pad: 0)
+            vertices[2 * index + 1] = Vertex(position: peak, color: fill, uv: SIMD2(0, 1), level: level, _pad: 0)
+            vertices[fillCount + index] = Vertex(position: peak, color: renderState.lineColor, uv: SIMD2(0, 1), level: level, _pad: 0)
         }
 
-        // Single combined copy is more efficient than two separate memcpy calls
-        guard let vertexBuffer else {
-            encoder.endEncoding()
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
-            return
-        }
-        let bufferContents = vertexBuffer.contents()
-        fillVerts.withUnsafeBytes { fillPtr in
-            lineVerts.withUnsafeBytes { linePtr in
-                guard let fillBaseAddress = fillPtr.baseAddress,
-                      let lineBaseAddress = linePtr.baseAddress else { return }
-                bufferContents.copyMemory(from: fillBaseAddress, byteCount: fillBytes)
-                bufferContents.advanced(by: fillBytes).copyMemory(from: lineBaseAddress, byteCount: lineBytes)
-            }
-        }
-
-        // Fill
         encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: fillVerts.count)
-
-        // Line
-        encoder.setVertexBuffer(vertexBuffer, offset: fillBytes, index: 0)
-        encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: lineVerts.count)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: fillCount)
+        encoder.drawPrimitives(type: .lineStrip, vertexStart: fillCount, vertexCount: count)
 
         encoder.endEncoding()
         commandBuffer.present(drawable)
@@ -189,96 +154,6 @@ final class HardwareGraphsRenderer: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         // No-op (normalized coordinates)
-    }
-
-    private func smoothedValues(from values: [Float], smoothingAlpha: Float) -> [Float] {
-        guard values.count > 2 else { return values }
-
-        let alpha = max(0.05, min(smoothingAlpha, 1.0))
-        var result: [Float] = []
-        result.reserveCapacity(values.count)
-
-        var previous = max(0, min(values[0], 1))
-        result.append(previous)
-
-        for i in 1..<values.count {
-            let raw = max(0, min(values[i], 1))
-            let smoothed = (alpha * raw) + ((1.0 - alpha) * previous)
-            result.append(smoothed)
-            previous = smoothed
-        }
-
-        return result
-    }
-
-    // MARK: - Geometry
-
-    private func buildLineVertices(
-        values: [Float],
-        lineColor: SIMD4<Float>,
-        smoothingAlpha: Float
-    ) -> [Vertex] {
-        let displayValues = smoothedValues(from: values, smoothingAlpha: smoothingAlpha)
-        guard displayValues.count > 1 else { return [] }
-
-        var verts: [Vertex] = []
-        let count = displayValues.count
-
-        let color = lineColor
-
-        for i in 0..<count {
-            let v = max(0, min(displayValues[i], 1))
-            let x = -1.0 + (Float(i) / Float(count - 1)) * 2.0
-            let y = -1.0 + v * 2.0
-            verts.append(Vertex(
-                position: SIMD2<Float>(x, y),
-                color: color,
-                uv: SIMD2<Float>(0, 1),
-                level: v,
-                _pad: 0
-            ))
-        }
-
-        return verts
-    }
-
-    private func buildFillVertices(
-        values: [Float],
-        lineColor: SIMD4<Float>,
-        smoothingAlpha: Float
-    ) -> [Vertex] {
-        let displayValues = smoothedValues(from: values, smoothingAlpha: smoothingAlpha)
-        guard displayValues.count > 1 else { return [] }
-
-        var verts: [Vertex] = []
-        let count = displayValues.count
-
-        // Same color as line but translucent alpha
-        let fillColor = SIMD4<Float>(lineColor.x, lineColor.y, lineColor.z, 0.18)
-
-        for i in 0..<count {
-            let v = max(0, min(displayValues[i], 1))
-            let x = -1.0 + (Float(i) / Float(count - 1)) * 2.0
-            let y = -1.0 + v * 2.0
-
-            // baseline at y=-1 (0%) then actual point
-            verts.append(Vertex(
-                position: SIMD2<Float>(x, -1.0),
-                color: fillColor,
-                uv: SIMD2<Float>(0, 0),
-                level: v,
-                _pad: 0
-            ))
-            verts.append(Vertex(
-                position: SIMD2<Float>(x, y),
-                color: fillColor,
-                uv: SIMD2<Float>(0, 1),
-                level: v,
-                _pad: 0
-            ))
-        }
-
-        return verts
     }
 
     private func locked<T>(_ operation: () -> T) -> T {
@@ -304,5 +179,35 @@ final class HardwareGraphsRenderer: NSObject, MTKViewDelegate {
     private nonisolated static func sanitizedChannel(_ value: Float) -> Float {
         guard value.isFinite else { return 1 }
         return min(max(value, 0), 1)
+    }
+}
+
+nonisolated final class HardwareVertexBuffers: @unchecked Sendable {
+    // A buffer has one writer until commit, then belongs to the GPU. Only the
+    // completion handler may put it back into the locked cache for reuse.
+    private struct Slot: @unchecked Sendable {
+        let buffer: MTLBuffer
+    }
+
+    private let lock = NSLock()
+    private var available: Slot?
+
+    func acquire(for command: MTLCommandBuffer, length: Int) -> MTLBuffer? {
+        let cached = lock.withLock {
+            defer { available = nil }
+            return available
+        }
+        let slot: Slot
+        if let cached, cached.buffer.length >= length {
+            slot = cached
+        } else {
+            guard let buffer = command.device.makeBuffer(length: length + length / 5, options: .storageModeShared) else { return nil }
+            slot = Slot(buffer: buffer)
+        }
+        command.addCompletedHandler { [weak self] _ in
+            guard let self else { return }
+            self.lock.withLock { self.available = slot }
+        }
+        return slot.buffer
     }
 }

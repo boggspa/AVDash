@@ -119,7 +119,7 @@ private final class NeuralEngineCapsuleMTKView: MTKView {
     }
 }
 
-struct NeuralEngineCapsuleMetalView: NSViewRepresentable {
+struct NeuralEngineCapsuleMetalView: NSViewRepresentable, Equatable {
     let visibleCapsuleCount: Int
     let isIdle: Bool
     let isActive: Bool
@@ -148,21 +148,21 @@ struct NeuralEngineCapsuleMetalView: NSViewRepresentable {
         view.layer?.backgroundColor = NSColor.clear.cgColor
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColorMake(0, 0, 0, 0)
-        view.framebufferOnly = false
+        view.framebufferOnly = true
         view.isPaused = true
         view.enableSetNeedsDisplay = true
         view.preferredFramesPerSecond = 30
         view.delegate = renderer
 
         context.coordinator.renderer = renderer
-        applyState(to: renderer)
         return view
     }
 
     func updateNSView(_ view: MTKView, context: Context) {
-        guard let renderer = context.coordinator.renderer else { return }
+        guard let renderer = context.coordinator.renderer, context.coordinator.previous != self else { return }
+        context.coordinator.previous = self
         applyState(to: renderer)
-        view.draw()
+        view.needsDisplay = true
     }
 
     private func applyState(to renderer: NeuralEngineCapsuleRenderer) {
@@ -180,5 +180,6 @@ struct NeuralEngineCapsuleMetalView: NSViewRepresentable {
 
     final class Coordinator {
         var renderer: NeuralEngineCapsuleRenderer?
+        var previous: NeuralEngineCapsuleMetalView?
     }
 }

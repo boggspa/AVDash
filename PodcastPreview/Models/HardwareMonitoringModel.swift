@@ -17,12 +17,11 @@ final class HardwareMonitoringModel {
     private let remoteBridge: RemoteHardwareMonitoringBridge?
 
     private init() {
-        let headlessServiceClient = HardwareMonitoringServiceClient()
-        let isHeadlessServiceReachable = headlessServiceClient.isServiceReachableSynchronously()
         let shouldUseHeadlessBackend =
             HardwareMonitoringFeatureFlags.prefersHeadlessAgentBackend
-            && headlessServiceClient.isSupportedPlatform
-            && isHeadlessServiceReachable
+            && (HardwareMonitoringServiceAvailability.usesSMAppServiceDaemon
+                ? HardwareMonitoringServiceAvailability.isModernDaemonInstalled
+                : HardwareMonitoringServiceClient().isServiceReachableSynchronously())
 
         if shouldUseHeadlessBackend {
             self.collectorService = nil
@@ -34,7 +33,7 @@ final class HardwareMonitoringModel {
             let collectorService = HardwareCollectorService(
                 powerMetricsProvider: AppPowerMetricsProvider.live,
                 appGPUUsageProvider: AppGPUUsageProvider.live,
-                runningApplicationProvider: AppRunningApplicationProvider.live
+                runningApplicationProvider: HeadlessRunningApplicationProvider.shared
             )
             self.collectorService = collectorService
 
@@ -124,11 +123,9 @@ final class HardwareMonitoringModel {
 
 @MainActor
 private final class RemoteHardwareMonitoringBridge {
-    private static let collectorSnapshotPollingIntervalSeconds = 2
-    private static let usablePowerSnapshotGraceWindow: TimeInterval = 8.0
     private static var liveSeriesCapacity: Int {
         HardwareCollectionSettings.liveSeriesCapacity(
-            sampleIntervalSeconds: collectorSnapshotPollingIntervalSeconds
+            sampleIntervalSeconds: HardwareSamplerCadencePolicy.heartbeatIntervalSeconds(for: .focusedHighResolution)
         )
     }
     private static let diskHistoryNormalizationCeilingMBps = 500.0
@@ -147,7 +144,7 @@ private final class RemoteHardwareMonitoringBridge {
     let gpuClientsSampler = GPUClientsSampler()
     let diskIOSampler = DiskIOSampler()
     let networkSampler = NetworkStatsSampler()
-    let networkInterfaceSampler = NetworkInterfaceSampler(autoRefresh: true)
+    let networkInterfaceSampler = NetworkInterfaceSampler(autoRefresh: false)
     let mediaEngineSampler = MediaEngineStatsSampler()
     let powerStatsSampler = PowerStatsSampler()
     let historyReader: any HardwareHistoryQuerying
@@ -160,23 +157,19 @@ private final class RemoteHardwareMonitoringBridge {
     private let localPowerFallbackSampler: PowerStatsSampler?
     private var pollTimer: DispatchSourceTimer?
     private var isFetchingSnapshot = false
-    private var lastUsablePowerSnapshot: PowerStatsSamplerLiveSnapshot?
-    private var lastUsablePowerSnapshotDate: Date?
     private var baseProfile: HardwareCollectionProfile = .historyOnly
     private var demandProfiles: [UUID: HardwareCollectionProfile] = [:]
     private var activeProfile: HardwareCollectionProfile = .historyOnly
-    private var lastAppliedDashboardSequence: UInt64?
-    private var dashboardTransportMode: DashboardTransportMode = .dashboardFrame
-    private var supportsCollectionProfileUpdates = true
+    private var lastPollingSnapshot: HardwareCollectorPollingSnapshot?
+    private var transport = HardwareDashboardTransport()
+    private var confirmedProfile: HardwareCollectionProfile?
+    private var profileRequestInFlight = false
+    private var profileRetry: Task<Void, Never>?
+    private var needsLocalMediaSampler = false
+    private var needsLocalNetworkSampler = false
 
     private(set) var latestTelemetryFrame = HardwareTelemetryFrame()
     private(set) var isHardwareStatsActive = false
-
-    private enum DashboardTransportMode {
-        case dashboardFrame
-        case pollingSnapshot
-        case collectorSnapshot
-    }
 
     private var usesLocalPowerMetricsFallback: Bool {
         HardwareMonitoringServiceAvailability.usesLegacyUserLaunchAgent
@@ -209,6 +202,7 @@ private final class RemoteHardwareMonitoringBridge {
 
     deinit {
         pollTimer?.cancel()
+        profileRetry?.cancel()
         localPowerFallbackSampler?.stop()
         Task { @MainActor [client] in
             client.invalidate()
@@ -216,140 +210,119 @@ private final class RemoteHardwareMonitoringBridge {
     }
 
     func activateHeadlessCollectorIfNeeded(profile: HardwareCollectionProfile = .historyOnly) {
-        activateHeadlessCollectorIfNeeded(profile: profile, seedSnapshot: false)
-    }
-
-    private func activateHeadlessCollectorIfNeeded(profile: HardwareCollectionProfile, seedSnapshot: Bool) {
         guard client.isSupportedPlatform else { return }
         baseProfile = profile
-
-        client.startMonitoring { [weak self] status in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let status {
-                    self.isHardwareStatsActive = status.isMonitoringActive
-                }
-                self.applyResolvedCollectionProfile()
-                if seedSnapshot {
-                    self.refreshDashboardFrame(forceApply: true)
-                }
-            }
-        }
+        applyResolvedCollectionProfile()
     }
 
     func beginHardwareStatsDemand(_ profile: HardwareCollectionProfile) -> HardwareStatsDemandToken {
         let demandID = UUID()
         demandProfiles[demandID] = profile
-        if profile.priority >= HardwareCollectionProfile.dashboard.priority {
-            startDashboardAuxiliarySamplers()
-        }
         applyResolvedCollectionProfile()
 
         return HardwareStatsDemandToken { [weak self] in
             self?.demandProfiles.removeValue(forKey: demandID)
             self?.applyResolvedCollectionProfile()
-            self?.stopDashboardAuxiliarySamplersIfIdle()
         }
     }
 
     func startMonitoringUI() {
-        startDashboardAuxiliarySamplers()
-        startPolling()
-        activateHeadlessCollectorIfNeeded(profile: .dashboard, seedSnapshot: true)
+        activateHeadlessCollectorIfNeeded(profile: .dashboard)
     }
 
     func stopMonitoringUI() {
-        pollTimer?.cancel()
-        pollTimer = nil
-        localPowerFallbackSampler?.stop()
-        networkInterfaceSampler.stop()
-        mediaEngineSampler.stop()
-        baseProfile = .historyOnly
-        applyResolvedCollectionProfile()
+        activateHeadlessCollectorIfNeeded(profile: .historyOnly)
     }
 
-    private func startDashboardAuxiliarySamplers() {
-        localPowerFallbackSampler?.start()
-        gpuIdentityProber.start()
-        memoryIdentityProber.start()
-        networkInterfaceSampler.start()
-        mediaEngineSampler.start()
-    }
-
-    private func stopDashboardAuxiliarySamplersIfIdle() {
-        let nextProfile = HardwareCollectionProfile.highest([baseProfile] + Array(demandProfiles.values))
-        guard nextProfile.priority < HardwareCollectionProfile.dashboard.priority else { return }
-        localPowerFallbackSampler?.stop()
-        networkInterfaceSampler.stop()
-        mediaEngineSampler.stop()
+    private func updateLocalFallbacks(media: Bool, network: Bool) {
+        let dashboardVisible = activeProfile.priority >= HardwareCollectionProfile.dashboard.priority
+        let useMedia = dashboardVisible && media
+        let useNetwork = dashboardVisible && network
+        if useMedia != needsLocalMediaSampler {
+            needsLocalMediaSampler = useMedia
+            if useMedia { mediaEngineSampler.start() } else { mediaEngineSampler.stop() }
+        }
+        if useNetwork != needsLocalNetworkSampler {
+            needsLocalNetworkSampler = useNetwork
+            if useNetwork { networkInterfaceSampler.start() } else { networkInterfaceSampler.stop() }
+        }
     }
 
     private func applyResolvedCollectionProfile() {
         let nextProfile = HardwareCollectionProfile.highest([baseProfile] + Array(demandProfiles.values))
-        let didChangeProfile = nextProfile != activeProfile
-        let shouldRestartPolling = didChangeProfile
-        activeProfile = nextProfile
-
-        if supportsCollectionProfileUpdates {
-            client.setCollectionProfile(nextProfile) { [weak self] status in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let status {
-                        self.isHardwareStatsActive = status.isMonitoringActive
-                    } else {
-                        self.supportsCollectionProfileUpdates = false
-                        self.dashboardTransportMode = .collectorSnapshot
-                        self.client.invalidate()
-                        self.applyLegacyMonitoringState(for: nextProfile, force: true)
-                    }
-                }
+        if nextProfile != activeProfile {
+            let wasVisible = activeProfile.priority >= HardwareCollectionProfile.dashboard.priority
+            let isVisible = nextProfile.priority >= HardwareCollectionProfile.dashboard.priority
+            activeProfile = nextProfile
+            profileRetry?.cancel()
+            profileRetry = nil
+            if isVisible && !wasVisible {
+                localPowerFallbackSampler?.start()
+                gpuIdentityProber.start()
+                memoryIdentityProber.start()
+            } else if wasVisible && !isVisible {
+                localPowerFallbackSampler?.stop()
+                updateLocalFallbacks(media: false, network: false)
             }
-        } else {
-            applyLegacyMonitoringState(for: nextProfile, force: didChangeProfile)
+            restartPolling()
         }
-
-        guard shouldRestartPolling,
-              nextProfile.priority >= HardwareCollectionProfile.dashboard.priority else { return }
-        restartPolling()
+        requestCollectionProfile()
     }
 
-    private func applyLegacyMonitoringState(for profile: HardwareCollectionProfile, force: Bool) {
-        guard force else { return }
-        if profile.priority >= HardwareCollectionProfile.dashboard.priority {
-            client.startMonitoring { [weak self] status in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let status {
-                        self.isHardwareStatsActive = status.isMonitoringActive
-                    }
-                    self.refreshCollectorSnapshotFallback(forceApply: true)
+    private func requestCollectionProfile(isRetry: Bool = false) {
+        guard !profileRequestInFlight, profileRetry == nil, confirmedProfile != activeProfile else { return }
+        profileRequestInFlight = true
+        let requested = activeProfile
+        client.setCollectionProfile(requested) { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.profileRequestInFlight = false
+                self.confirmedProfile = status?.activeProfile
+                if let status {
+                    self.isHardwareStatsActive = status.isMonitoringActive
+                }
+                if requested != self.activeProfile {
+                    self.requestCollectionProfile()
+                    return
+                }
+                guard status == nil else { return }
+                if isRetry, self.transport.mode == .collectorSnapshot {
+                    self.applyLegacyMonitoringState(for: requested)
+                }
+                self.profileRetry = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: isRetry ? 60_000_000_000 : 5_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.profileRetry = nil
+                    self.requestCollectionProfile(isRetry: true)
                 }
             }
+        }
+    }
+
+    private func applyLegacyMonitoringState(for profile: HardwareCollectionProfile) {
+        let completion: (HardwareCollectorStatusSnapshot?) -> Void = { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeProfile == profile, let status else { return }
+                self.isHardwareStatsActive = status.isMonitoringActive
+            }
+        }
+        if profile == .historyOnly {
+            client.stopMonitoring(completion: completion)
         } else {
-            client.stopMonitoring { [weak self] status in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let status {
-                        self.isHardwareStatsActive = status.isMonitoringActive
-                    }
-                }
-            }
+            client.startMonitoring(completion: completion)
         }
     }
 
     private func restartPolling() {
         pollTimer?.cancel()
         pollTimer = nil
-        startPolling()
-    }
+        guard activeProfile != .historyOnly else { return }
 
-    private func startPolling() {
-        guard pollTimer == nil else { return }
-
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(
             deadline: .now(),
-            repeating: .seconds(Self.collectorSnapshotPollingIntervalSeconds)
+            repeating: .seconds(HardwareSamplerCadencePolicy.heartbeatIntervalSeconds(for: activeProfile)),
+            leeway: .milliseconds(100)
         )
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
@@ -360,85 +333,44 @@ private final class RemoteHardwareMonitoringBridge {
         pollTimer = timer
     }
 
-    private func refreshCollectorSnapshot() {
-        guard client.isSupportedPlatform, !isFetchingSnapshot else { return }
+    private func refreshDashboardFrame() {
+        guard client.isSupportedPlatform, activeProfile != .historyOnly, !isFetchingSnapshot else { return }
         isFetchingSnapshot = true
-
-        client.fetchCollectorSnapshot { [weak self] snapshot in
+        let receive: (HardwareCollectorPollingSnapshot?) -> Void = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.isFetchingSnapshot = false
-                guard let snapshot else { return }
-                self.applySeed(snapshot)
-            }
-        }
-    }
-
-    private func refreshDashboardFrame(forceApply: Bool = false) {
-        guard client.isSupportedPlatform, !isFetchingSnapshot else { return }
-
-        switch dashboardTransportMode {
-        case .dashboardFrame:
-            break
-        case .pollingSnapshot:
-            refreshPollingSnapshotFallback(forceApply: forceApply)
-            return
-        case .collectorSnapshot:
-            refreshCollectorSnapshotFallback(forceApply: forceApply)
-            return
-        }
-
-        isFetchingSnapshot = true
-
-        client.fetchDashboardFrame { [weak self] frame in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isFetchingSnapshot = false
-                guard let frame else {
-                    self.client.invalidate()
-                    self.dashboardTransportMode = .collectorSnapshot
-                    self.refreshCollectorSnapshotFallback(forceApply: true)
-                    return
-                }
-                if !forceApply, self.lastAppliedDashboardSequence == frame.sequenceNumber {
-                    return
-                }
-                self.lastAppliedDashboardSequence = frame.sequenceNumber
-                self.apply(frame.pollingSnapshot)
-            }
-        }
-    }
-
-    private func refreshPollingSnapshotFallback(forceApply: Bool = false) {
-        guard client.isSupportedPlatform, !isFetchingSnapshot else { return }
-        isFetchingSnapshot = true
-
-        client.fetchPollingSnapshot { [weak self] snapshot in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isFetchingSnapshot = false
-                guard let snapshot else {
-                    self.client.invalidate()
-                    self.dashboardTransportMode = .collectorSnapshot
-                    self.refreshCollectorSnapshotFallback(forceApply: true)
-                    return
-                }
+                self.finishPolling(snapshot?.status)
+                guard let snapshot, self.activeProfile != .historyOnly else { return }
                 self.apply(snapshot)
             }
         }
+        switch transport.nextRequest(at: ProcessInfo.processInfo.systemUptime) {
+        case .dashboardFrame:
+            client.fetchDashboardFrame { frame in receive(frame?.pollingSnapshot) }
+        case .pollingSnapshot:
+            client.fetchPollingSnapshot(completion: receive)
+        case .collectorSnapshot:
+            client.fetchCollectorSnapshot { [weak self] snapshot in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.finishPolling(snapshot?.status)
+                    guard let snapshot, self.activeProfile != .historyOnly else { return }
+                    self.lastPollingSnapshot = nil
+                    self.applySeed(snapshot)
+                }
+            }
+        @unknown default:
+            client.fetchPollingSnapshot(completion: receive)
+        }
     }
 
-    private func refreshCollectorSnapshotFallback(forceApply: Bool = false) {
-        guard client.isSupportedPlatform, !isFetchingSnapshot else { return }
-        isFetchingSnapshot = true
-
-        client.fetchCollectorSnapshot { [weak self] snapshot in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isFetchingSnapshot = false
-                guard let snapshot else { return }
-                self.applySeed(snapshot)
-            }
+    private func finishPolling(_ status: HardwareCollectorStatusSnapshot?) {
+        isFetchingSnapshot = false
+        transport.finish(success: status != nil, at: ProcessInfo.processInfo.systemUptime)
+        guard let status, activeProfile != .historyOnly, !profileRequestInFlight else { return }
+        if !status.isMonitoringActive || status.activeProfile != activeProfile {
+            confirmedProfile = nil
+            requestCollectionProfile()
         }
     }
 
@@ -459,8 +391,10 @@ private final class RemoteHardwareMonitoringBridge {
         }
         diskIOSampler.applyRemoteSnapshot(snapshot.diskIO)
         networkSampler.applyRemoteSnapshot(snapshot.network)
-        // Note: networkInterfaceSampler collects data locally via SystemConfiguration
-        // since daemon does not provide networkInterfaceSnapshot in live snapshot
+        updateLocalFallbacks(
+            media: snapshot.mediaEngine.latestCapabilityState == nil && snapshot.mediaEngine.latestActivitySummary == nil && !snapshot.mediaEngine.isSupported,
+            network: snapshot.networkInterfaceSnapshot == nil
+        )
         if let networkInterfaceSnapshot = snapshot.networkInterfaceSnapshot {
             let samplerSnapshot = NetworkInterfaceSamplerLiveSnapshot(
                 ipv4Address: networkInterfaceSnapshot.ipv4Address ?? "—",
@@ -472,34 +406,67 @@ private final class RemoteHardwareMonitoringBridge {
             )
             networkInterfaceSampler.applyRemoteSnapshot(samplerSnapshot)
         }
-        mediaEngineSampler.applyRemoteSnapshot(snapshot.mediaEngine)
+        if !needsLocalMediaSampler {
+            mediaEngineSampler.applyRemoteSnapshot(snapshot.mediaEngine)
+        }
         applyPowerSnapshot(snapshot.power)
     }
 
     private func apply(_ snapshot: HardwareCollectorPollingSnapshot) {
+        let previous = lastPollingSnapshot
         latestTelemetryFrame = snapshot.latestTelemetryFrame
         isHardwareStatsActive = snapshot.status.isMonitoringActive
 
-        cpuSampler.applyRemoteSnapshot(makeCPUSnapshot(from: snapshot.cpu))
-        thermalSampler.applyRemoteSnapshot(makeThermalSnapshot(from: snapshot.thermal))
-        gpuSampler.applyRemoteSnapshot(makeGPUSnapshot(from: snapshot.gpu))
-        ramSampler.applyRemoteSnapshot(makeRAMSnapshot(from: snapshot.ram))
-        storageSampler.applyRemoteSnapshot(snapshot.storage)
-        aneSampler.applyRemoteSnapshot(makeANESnapshot(from: snapshot.ane))
-        appSampler.applyRemoteSnapshot(snapshot.app)
-        runningAppsSampler.applyRemoteSnapshot(snapshot.runningApps)
-        if let gpuClientsSnapshot = snapshot.gpuClients {
+        if previous?.cpu != snapshot.cpu {
+            cpuSampler.applyRemoteSnapshot(makeCPUSnapshot(from: snapshot.cpu))
+        }
+        if previous?.gpu != snapshot.gpu {
+            gpuSampler.applyRemoteSnapshot(makeGPUSnapshot(from: snapshot.gpu))
+        }
+        if previous?.ram != snapshot.ram {
+            ramSampler.applyRemoteSnapshot(makeRAMSnapshot(from: snapshot.ram))
+        }
+        if previous?.thermal != snapshot.thermal {
+            thermalSampler.applyRemoteSnapshot(makeThermalSnapshot(from: snapshot.thermal))
+        }
+        if previous?.storage != snapshot.storage {
+            storageSampler.applyRemoteSnapshot(snapshot.storage)
+        }
+        if previous?.ane != snapshot.ane {
+            aneSampler.applyRemoteSnapshot(makeANESnapshot(from: snapshot.ane))
+        }
+        if previous?.app != snapshot.app {
+            appSampler.applyRemoteSnapshot(snapshot.app)
+        }
+        if previous?.runningApps != snapshot.runningApps {
+            runningAppsSampler.applyRemoteSnapshot(snapshot.runningApps)
+        }
+        if let gpuClientsSnapshot = snapshot.gpuClients, previous?.gpuClients != gpuClientsSnapshot {
             gpuClientsSampler.applyRemoteSnapshot(gpuClientsSnapshot)
         }
-        diskIOSampler.applyRemoteSnapshot(makeDiskIOSnapshot(from: snapshot.diskIO))
-        networkSampler.applyRemoteSnapshot(makeNetworkSnapshot(from: snapshot.network))
-        mediaEngineSampler.applyRemoteSnapshot(makeMediaEngineSnapshot(from: snapshot.mediaEngine))
-        applyPowerSnapshot(makePowerSnapshot(from: snapshot.power))
+        if previous?.diskIO != snapshot.diskIO {
+            diskIOSampler.applyRemoteSnapshot(makeDiskIOSnapshot(from: snapshot.diskIO))
+        }
+        if previous?.network != snapshot.network {
+            networkSampler.applyRemoteSnapshot(makeNetworkSnapshot(from: snapshot.network))
+        }
+        updateLocalFallbacks(
+            media: snapshot.mediaEngine.latestCapabilityState == nil && snapshot.mediaEngine.latestActivitySummary == nil,
+            network: snapshot.networkInterfaceSnapshot == nil
+        )
+        if !needsLocalMediaSampler, previous?.mediaEngine != snapshot.mediaEngine {
+            mediaEngineSampler.applyRemoteSnapshot(makeMediaEngineSnapshot(from: snapshot.mediaEngine))
+        }
+        if previous?.power != snapshot.power || localPowerFallbackSampler != nil {
+            applyPowerSnapshot(makePowerSnapshot(from: snapshot.power))
+        }
         applyIdentityMetadata(from: snapshot)
+        lastPollingSnapshot = snapshot
     }
 
     private func applyIdentityMetadata(from snapshot: HardwareCollectorPollingSnapshot) {
-        if let gpuIdentityUnits = snapshot.gpuIdentityUnits, !gpuIdentityUnits.isEmpty {
+        if let gpuIdentityUnits = snapshot.gpuIdentityUnits, !gpuIdentityUnits.isEmpty,
+           gpuIdentityProber.gpuUnits != gpuIdentityUnits {
             gpuIdentityProber.gpuUnits = gpuIdentityUnits
             gpuIdentityProber.isLoading = false
             gpuIdentityProber.lastProbeDate = latestTelemetryFrame.timestamp
@@ -509,7 +476,7 @@ private final class RemoteHardwareMonitoringBridge {
             gpuIdentityProber.lastProbeDate = latestTelemetryFrame.timestamp
         }
 
-        if let memoryIdentityUnit = snapshot.memoryIdentityUnit {
+        if let memoryIdentityUnit = snapshot.memoryIdentityUnit, memoryIdentityProber.memoryUnit != memoryIdentityUnit {
             memoryIdentityProber.memoryUnit = memoryIdentityUnit
             memoryIdentityProber.isLoading = false
             memoryIdentityProber.lastProbeDate = latestTelemetryFrame.timestamp
@@ -520,7 +487,8 @@ private final class RemoteHardwareMonitoringBridge {
             memoryIdentityProber.lastProbeDate = latestTelemetryFrame.timestamp
         }
 
-        if let networkInterfaceSnapshot = snapshot.networkInterfaceSnapshot {
+        if let networkInterfaceSnapshot = snapshot.networkInterfaceSnapshot,
+           networkInterfaceSampler.latestSnapshot != networkInterfaceSnapshot {
             networkInterfaceSampler.applyRemoteSnapshot(
                 NetworkInterfaceSamplerLiveSnapshot(
                     ipv4Address: networkInterfaceSnapshot.ipv4Address ?? "—",
@@ -610,38 +578,13 @@ private final class RemoteHardwareMonitoringBridge {
     }
 
     private func applyPowerSnapshot(_ snapshot: PowerStatsSamplerLiveSnapshot) {
-        let now = Date()
-
-        if snapshotHasLiveReadings(snapshot) {
-            lastUsablePowerSnapshot = snapshot
-            lastUsablePowerSnapshotDate = now
-            powerStatsSampler.applyRemoteSnapshot(snapshot)
-            return
-        }
-
-        if snapshot.sampleStatus == .stale {
-            powerStatsSampler.applyRemoteSnapshot(snapshot)
-            return
-        }
-
         if usesLocalPowerMetricsFallback,
+           !snapshotHasLiveReadings(snapshot),
            let fallbackSnapshot = localPowerFallbackSampler?.liveSnapshot,
            snapshotHasLiveReadings(fallbackSnapshot) {
-            lastUsablePowerSnapshot = fallbackSnapshot
-            lastUsablePowerSnapshotDate = now
             powerStatsSampler.applyRemoteSnapshot(fallbackSnapshot)
             return
         }
-
-        if let lastUsablePowerSnapshot,
-           let lastUsablePowerSnapshotDate,
-           now.timeIntervalSince(lastUsablePowerSnapshotDate) < Self.usablePowerSnapshotGraceWindow {
-            powerStatsSampler.applyRemoteSnapshot(lastUsablePowerSnapshot)
-            return
-        }
-
-        self.lastUsablePowerSnapshot = nil
-        self.lastUsablePowerSnapshotDate = nil
         powerStatsSampler.applyRemoteSnapshot(snapshot)
     }
 
@@ -687,6 +630,7 @@ private final class RemoteHardwareMonitoringBridge {
         to currentSeries: MetricSeries,
         at timestamp: Date
     ) -> MetricSeries {
+        guard currentSeries.latestSample?.timestamp != timestamp else { return currentSeries }
         var series = currentSeries
         series.append(value, at: timestamp, capacity: Self.liveSeriesCapacity)
         return series
@@ -709,6 +653,7 @@ private final class RemoteHardwareMonitoringBridge {
             } else {
                 series = MetricSeries(key: key, unit: unit)
             }
+            guard series.latestSample?.timestamp != timestamp else { return series }
             series.append(index < values.count ? values[index] : nil, at: timestamp, capacity: Self.liveSeriesCapacity)
             return series
         }
@@ -724,6 +669,7 @@ private final class RemoteHardwareMonitoringBridge {
     ) -> HardwareDeviceMetricSeries {
         var series: HardwareDeviceMetricSeries
         if let currentSeries, currentSeries.key == key, currentSeries.unit == unit {
+            guard currentSeries.latestSample?.timestamp != timestamp else { return currentSeries }
             series = currentSeries
         } else {
             series = HardwareDeviceMetricSeries(
@@ -1075,7 +1021,10 @@ private final class RemoteHardwareMonitoringBridge {
         let activitySummary = snapshot.latestActivitySummary
         let recentSessions = snapshot.recentSessions
         var activityHistory = mediaEngineSampler.activityHistory
-        if let activitySummary {
+        var activitySeries = mediaEngineSampler.activitySeries
+        let sampleDate = snapshot.sampleDate ?? latestTelemetryFrame.timestamp
+        if let activitySummary, activitySeries.latestSample?.timestamp != sampleDate {
+            activitySeries.append(activitySummary.activityValue, at: sampleDate, capacity: Self.liveSeriesCapacity)
             activityHistory.append(Float(activitySummary.activityValue))
             if activityHistory.count > Self.liveSeriesCapacity {
                 activityHistory.removeFirst(activityHistory.count - Self.liveSeriesCapacity)
@@ -1101,15 +1050,13 @@ private final class RemoteHardwareMonitoringBridge {
             activityState: activitySummary?.activityState ?? .idle,
             activityValue: Float(activitySummary?.activityValue ?? 0),
             activityHistory: activityHistory,
-            activitySeries: mediaEngineSampler.activitySeries
+            activitySeries: activitySeries
         )
     }
 
     private func makePowerSnapshot(from snapshot: PowerStatsSamplerPollingSnapshot) -> PowerStatsSamplerLiveSnapshot {
-        let sampleTimestamp = timestamp(
-            latestSnapshot: snapshot.latestSnapshot,
-            fallback: latestTelemetryFrame.timestamp
-        )
+        let sampleTimestamp = snapshot.lastPowerSampleDate ?? snapshot.latestReadingsSnapshot?.lastPowerSampleDate
+            ?? snapshot.latestSnapshot?.timestamp ?? latestTelemetryFrame.timestamp
         let systemSnapshot = snapshot.latestSystemSnapshot
         let readingsSnapshot = snapshot.latestReadingsSnapshot
         let shouldRecordLivePower = (readingsSnapshot?.sampleStatus ?? snapshot.sampleStatus) == .live

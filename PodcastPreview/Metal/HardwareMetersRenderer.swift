@@ -22,10 +22,9 @@ final class HardwareMetersRenderer: NSObject, MTKViewDelegate {
         var _pad: Float
     }
 
-    private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
-    private var vertexBuffer: MTLBuffer?
+    private let buffers = HardwareVertexBuffers()
     private let stateLock = NSLock()
     private var lockedCoreUsages: [Float] = []
 
@@ -48,7 +47,6 @@ final class HardwareMetersRenderer: NSObject, MTKViewDelegate {
             return nil
         }
 
-        self.device = device
         self.commandQueue = queue
         self.pipelineState = pipelineState
 
@@ -94,17 +92,7 @@ final class HardwareMetersRenderer: NSObject, MTKViewDelegate {
 
         let length = vertices.count * MemoryLayout<Vertex>.stride
 
-        if vertexBuffer == nil || vertexBuffer!.length < length {
-            guard let newBuffer = device.makeBuffer(length: length, options: .storageModeShared) else {
-                encoder.endEncoding()
-                commandBuffer.present(drawable)
-                commandBuffer.commit()
-                return
-            }
-            vertexBuffer = newBuffer
-        }
-
-        guard let vertexBuffer else {
+        guard let vertexBuffer = buffers.acquire(for: commandBuffer, length: length) else {
             encoder.endEncoding()
             commandBuffer.present(drawable)
             commandBuffer.commit()

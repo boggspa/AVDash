@@ -51,7 +51,7 @@ final class RemoteHardwareManager: ObservableObject {
     private lazy var localCollectorService = HardwareCollectorService(
         powerMetricsProvider: AppPowerMetricsProvider.live,
         appGPUUsageProvider: AppGPUUsageProvider.live,
-        runningApplicationProvider: AppRunningApplicationProvider.live
+        runningApplicationProvider: HeadlessRunningApplicationProvider.shared
     )
 
     private init() {

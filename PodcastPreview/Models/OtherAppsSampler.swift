@@ -121,6 +121,7 @@ final class OtherAppsSampler: ObservableObject {
     private let gpuClientsSampler: GPUClientsSampler?
     private let iconProvider: AppRunningApplicationProvider?
     private var cancellables: Set<AnyCancellable> = []
+    private var iconsByPID: [Int32: (key: String, image: NSImage?)] = [:]
     private var liveHistoryByProcessKey: [String: [LiveHistorySample]] = [:]
     private var cumulativeResourceScoreByProcessKey: [String: Double] = [:]
     private var lastSeenResourceProcessDates: [String: Date] = [:]
@@ -140,22 +141,15 @@ final class OtherAppsSampler: ObservableObject {
         self.iconProvider = iconProvider
         rebuildRows()
 
-        sampler.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.rebuildRows()
-            }
-            .store(in: &cancellables)
-
-        gpuClientsSampler?.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.rebuildRows()
-            }
-            .store(in: &cancellables)
-
-        gpuSampler?.objectWillChange
-            .receive(on: DispatchQueue.main)
+        var changes = [sampler.$topRows.dropFirst().map { _ in () }.eraseToAnyPublisher()]
+        if let gpuClientsSampler {
+            changes.append(gpuClientsSampler.$activeApps.dropFirst().map { _ in () }.eraseToAnyPublisher())
+        }
+        if let gpuSampler {
+            changes.append(gpuSampler.$gpus.dropFirst().map { _ in () }.eraseToAnyPublisher())
+        }
+        Publishers.MergeMany(changes)
+            .debounce(for: .milliseconds(60), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.rebuildRows()
             }
@@ -164,7 +158,7 @@ final class OtherAppsSampler: ObservableObject {
 
     private func rebuildRows() {
         let gpuApps = gpuClientsSampler?.activeApps ?? []
-        let gpuAppsByPID = Dictionary(uniqueKeysWithValues: gpuApps.map { ($0.pid, $0) })
+        let gpuAppsByPID = Dictionary(gpuApps.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let totalGPUTimeNS = gpuApps.reduce(UInt64(0)) { partialResult, next in
             partialResult &+ (next.gpuDeltaTimeNS ?? 0)
         }
@@ -177,6 +171,8 @@ final class OtherAppsSampler: ObservableObject {
             ) * 100.0
         }
         let sampleTimestamp = Date()
+        let visiblePIDs = Set(sampler.topRows.map(\.pid))
+        iconsByPID = iconsByPID.filter { visiblePIDs.contains($0.key) }
 
         let baseRows = sampler.topRows.map { row in
             let gpuApp = gpuAppsByPID[row.pid]
@@ -193,10 +189,13 @@ final class OtherAppsSampler: ObservableObject {
                 bundleIdentifier: row.bundleIdentifier
             )
             let liveResourceScore = row.cpuPercent + (row.ramMB / 1024.0) + (gpuPercent ?? 0)
+            if let iconProvider, iconsByPID[row.pid]?.key != processIdentity.processKey {
+                iconsByPID[row.pid] = (processIdentity.processKey, iconProvider.icon(for: row.pid))
+            }
             return (
                 sourceRow: row,
                 processKey: processIdentity.processKey,
-                icon: iconProvider?.icon(for: row.pid),
+                icon: iconsByPID[row.pid]?.image,
                 isGPUActive: gpuApp?.isActive ?? false,
                 gpuShareRatio: gpuShareRatio,
                 gpuPercent: gpuPercent,

@@ -85,16 +85,10 @@ struct MetalCPUCoreMetersView: NSViewRepresentable {
         guard let renderer = context.coordinator.renderer else { return }
         nsView.layer?.contentsScale = max(appUIScale, 0.75)
 
-        let now = Date().timeIntervalSinceReferenceDate
-        let forceRedraw = now - context.coordinator.lastRedrawTime >= 0.5
-        let significantChange = metalArrayChangedSignificantly(
-            cores, context.coordinator.lastRenderedCores, threshold: 0.05
-        )
-        guard forceRedraw || (now - context.coordinator.lastRedrawTime >= 0.05 && significantChange) else { return }
+        guard context.coordinator.lastRenderedCores != cores else { return }
 
         renderer.update(coreUsages: cores)
         context.coordinator.lastRenderedCores = cores
-        context.coordinator.lastRedrawTime = now
         nsView.setNeedsDisplay(nsView.bounds)
     }
 
@@ -104,8 +98,7 @@ struct MetalCPUCoreMetersView: NSViewRepresentable {
 
     final class Coordinator {
         var renderer: HardwareMetersRenderer?
-        var lastRedrawTime: TimeInterval = 0
-        var lastRenderedCores: [Float] = []
+        var lastRenderedCores: [Float]?
     }
 }
 
@@ -134,14 +127,10 @@ struct MetalPressureMeterView: NSViewRepresentable {
     func updateNSView(_ nsView: MTKView, context: Context) {
         guard let renderer = context.coordinator.renderer else { return }
 
-        let now = Date().timeIntervalSinceReferenceDate
-        let forceRedraw = now - context.coordinator.lastRedrawTime >= 0.5
-        let significantChange = abs(value - context.coordinator.lastRenderedValue) > 0.05
-        guard forceRedraw || (now - context.coordinator.lastRedrawTime >= 0.05 && significantChange) else { return }
+        guard context.coordinator.lastRenderedValue != value else { return }
 
         renderer.value = value
         context.coordinator.lastRenderedValue = value
-        context.coordinator.lastRedrawTime = now
         nsView.setNeedsDisplay(nsView.bounds)
     }
 
@@ -149,8 +138,7 @@ struct MetalPressureMeterView: NSViewRepresentable {
 
     final class Coordinator {
         var renderer: PressureMeterRenderer?
-        var lastRedrawTime: TimeInterval = 0
-        var lastRenderedValue: Float = -1
+        var lastRenderedValue: Float?
     }
 }
 
@@ -166,8 +154,6 @@ final class PressureMeterRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
-    private var vertexBuffer: MTLBuffer?
-
     var value: Float = 0
 
     init?(mtkView: MTKView) {
@@ -213,12 +199,7 @@ final class PressureMeterRenderer: NSObject, MTKViewDelegate {
         let vertices = buildVertices()
         let length = vertices.count * MemoryLayout<Vertex>.stride
 
-        if vertexBuffer == nil || vertexBuffer!.length < length {
-            vertexBuffer = device.makeBuffer(length: length, options: .storageModeShared)
-        }
-
-        memcpy(vertexBuffer!.contents(), vertices, length)
-        encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(vertices, length: length, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
 
         encoder.endEncoding()
@@ -278,7 +259,6 @@ struct MetalUsageGraphView: NSViewRepresentable {
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         if let renderer = HardwareGraphsRenderer(mtkView: view) {
-            renderer.update(values: values, lineColor: lineColor)
             context.coordinator.renderer = renderer
         }
 
@@ -288,16 +268,11 @@ struct MetalUsageGraphView: NSViewRepresentable {
     func updateNSView(_ nsView: MTKView, context: Context) {
         guard let renderer = context.coordinator.renderer else { return }
 
-        let now = Date().timeIntervalSinceReferenceDate
-        let forceRedraw = now - context.coordinator.lastRedrawTime >= 0.5
-        let significantChange = metalArrayChangedSignificantly(
-            values, context.coordinator.lastRenderedValues, threshold: 0.05
-        )
-        guard forceRedraw || (now - context.coordinator.lastRedrawTime >= 0.05 && significantChange) else { return }
+        guard context.coordinator.lastRenderedColor != lineColor || context.coordinator.lastRenderedValues != values else { return }
 
         renderer.update(values: values, lineColor: lineColor)
         context.coordinator.lastRenderedValues = values
-        context.coordinator.lastRedrawTime = now
+        context.coordinator.lastRenderedColor = lineColor
         nsView.setNeedsDisplay(nsView.bounds)
     }
 
@@ -307,7 +282,7 @@ struct MetalUsageGraphView: NSViewRepresentable {
 
     final class Coordinator {
         var renderer: HardwareGraphsRenderer?
-        var lastRedrawTime: TimeInterval = 0
+        var lastRenderedColor: SIMD4<Float>?
         var lastRenderedValues: [Float] = []
     }
 }
@@ -1632,18 +1607,4 @@ struct GraphSettingsCard: View {
             return "1 sample / \(seconds)s"
         }
     }
-}
-
-// MARK: - Metal Render Helpers
-
-/// Returns true if the average per-element difference between two Float arrays exceeds `threshold`.
-/// Arrays with different counts always count as a significant change.
-private func metalArrayChangedSignificantly(_ new: [Float], _ last: [Float], threshold: Float) -> Bool {
-    guard new.count == last.count else { return true }
-    guard !new.isEmpty else { return false }
-    var totalDiff: Float = 0
-    for i in new.indices {
-        totalDiff += abs(new[i] - last[i])
-    }
-    return totalDiff / Float(new.count) > threshold
 }

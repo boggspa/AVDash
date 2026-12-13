@@ -244,21 +244,25 @@ public struct MediaEngineStatsSamplerPollingSnapshot: Codable, Equatable, Sendab
     public var latestCapabilityState: MediaEngineStatsSampler.CapabilityState?
     public var latestActivitySummary: MediaEngineStatsSampler.ActivitySummary?
     public var recentSessions: [MediaEngineStatsSampler.RecentSession]
+    public var sampleDate: Date?
 
     public init(
         latestCapabilityState: MediaEngineStatsSampler.CapabilityState?,
         latestActivitySummary: MediaEngineStatsSampler.ActivitySummary?,
-        recentSessions: [MediaEngineStatsSampler.RecentSession] = []
+        recentSessions: [MediaEngineStatsSampler.RecentSession] = [],
+        sampleDate: Date? = nil
     ) {
         self.latestCapabilityState = latestCapabilityState
         self.latestActivitySummary = latestActivitySummary
         self.recentSessions = recentSessions
+        self.sampleDate = sampleDate
     }
 
     private enum CodingKeys: String, CodingKey {
         case latestCapabilityState
         case latestActivitySummary
         case recentSessions
+        case sampleDate
     }
 
     public init(from decoder: Decoder) throws {
@@ -266,7 +270,8 @@ public struct MediaEngineStatsSamplerPollingSnapshot: Codable, Equatable, Sendab
         self.init(
             latestCapabilityState: try container.decodeIfPresent(MediaEngineStatsSampler.CapabilityState.self, forKey: .latestCapabilityState),
             latestActivitySummary: try container.decodeIfPresent(MediaEngineStatsSampler.ActivitySummary.self, forKey: .latestActivitySummary),
-            recentSessions: try container.decodeIfPresent([MediaEngineStatsSampler.RecentSession].self, forKey: .recentSessions) ?? []
+            recentSessions: try container.decodeIfPresent([MediaEngineStatsSampler.RecentSession].self, forKey: .recentSessions) ?? [],
+            sampleDate: try container.decodeIfPresent(Date.self, forKey: .sampleDate)
         )
     }
 }

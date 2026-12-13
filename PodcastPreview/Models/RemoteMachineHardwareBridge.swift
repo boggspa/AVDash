@@ -57,8 +57,7 @@ final class RemoteMachineHardwareBridge: ObservableObject {
         self.otherAppsSampler = OtherAppsSampler(
             sampler: runningAppsSampler,
             gpuSampler: gpuSampler,
-            gpuClientsSampler: gpuClientsSampler,
-            iconProvider: AppRunningApplicationProvider.live
+            gpuClientsSampler: gpuClientsSampler
         )
 
         // Subscribe to polling snapshots from the network connection

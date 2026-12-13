@@ -93,6 +93,21 @@ private func minimalPollingSnapshot(app: AppStatsSamplerPollingSnapshot) -> Hard
 }
 
 private func runHardwareDashboardCPUReductionTests() throws {
+    var transport = HardwareDashboardTransport()
+    transport.finish(success: false, at: 1)
+    try require(transport.mode == .dashboardFrame, "An isolated timeout must not change transport")
+    transport.finish(success: true, at: 2)
+    transport.finish(success: false, at: 3)
+    try require(transport.mode == .dashboardFrame, "Success clears earlier failures")
+    transport.finish(success: false, at: 4)
+    try require(transport.mode == .pollingSnapshot, "Try compact polling before the full snapshot")
+    transport.finish(success: false, at: 5)
+    transport.finish(success: false, at: 6)
+    try require(transport.mode == .collectorSnapshot, "Old helpers still support full snapshots")
+    transport.finish(success: true, at: 7)
+    try require(transport.nextRequest(at: 63) == .collectorSnapshot, "Avoid repeated transport probes")
+    try require(transport.nextRequest(at: 64) == .dashboardFrame, "Recover the dashboard after a transient outage")
+
     let gate = HardwareSampleGate()
     let queue = DispatchQueue(label: "hardware-tests.delayed-sample")
     let completed = DispatchSemaphore(value: 0)
@@ -214,6 +229,11 @@ private func runHardwareDashboardCPUReductionTests() throws {
     }
 
     let decodedFrame = try PropertyListDecoder().decode(HardwareDashboardFrame.self, from: encodedFrame)
+    try require(decodedFrame.pollingSnapshot.mediaEngine.sampleDate == nil, "Accept helpers without media timestamps")
+    var media = decodedFrame.pollingSnapshot.mediaEngine
+    media.sampleDate = sampleDate
+    let decodedMedia = try PropertyListDecoder().decode(MediaEngineStatsSamplerPollingSnapshot.self, from: PropertyListEncoder().encode(media))
+    try require(decodedMedia.sampleDate == sampleDate, "Keep the original media sample time across XPC")
     try require(decodedFrame.sequenceNumber == 42, "Dashboard frame sequence should round-trip")
     try require(decodedFrame.pollingSnapshot.app.cpuText == "12.5%", "Dashboard frame should preserve app text values")
     try requireApprox(decodedFrame.pollingSnapshot.app.metrics.cpuPercent, 12.5, "Dashboard frame should preserve app CPU percent")

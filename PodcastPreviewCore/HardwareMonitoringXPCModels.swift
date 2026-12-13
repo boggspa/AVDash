@@ -40,6 +40,46 @@ public enum HardwareCollectorSampleGroup: String, Codable, CaseIterable, Sendabl
     case mediaEngine
 }
 
+public struct HardwareDashboardTransport {
+    public enum Mode {
+        case dashboardFrame
+        case pollingSnapshot
+        case collectorSnapshot
+    }
+
+    public private(set) var mode: Mode = .dashboardFrame
+    private var failures = 0
+    private var retryAt: TimeInterval?
+
+    public init() {}
+
+    public mutating func nextRequest(at uptime: TimeInterval) -> Mode {
+        if let retryAt, uptime >= retryAt {
+            self = Self()
+        }
+        return mode
+    }
+
+    public mutating func finish(success: Bool, at uptime: TimeInterval) {
+        if success {
+            failures = 0
+            return
+        }
+        failures += 1
+        guard failures >= 2 else { return }
+        failures = 0
+        switch mode {
+        case .dashboardFrame:
+            mode = .pollingSnapshot
+            retryAt = uptime + 60
+        case .pollingSnapshot:
+            mode = .collectorSnapshot
+        case .collectorSnapshot:
+            self = Self()
+        }
+    }
+}
+
 public enum HardwareSamplerCadencePolicy {
     public static func heartbeatIntervalSeconds(for profile: HardwareCollectionProfile) -> Int {
         switch profile {

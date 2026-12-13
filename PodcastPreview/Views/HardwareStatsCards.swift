@@ -58,11 +58,7 @@ struct HardwareInsightsCard: View {
     /// Tracks when the LLM last ran for each time window so we don't call it
     /// more often than once every 15 minutes. Cache hits still apply instantly.
     @State private var lastAIEnhancementDates: [HardwareInsightWindow: Date] = [:]
-    // AI glow effect — opacity and rotation driven by isAIEnhancing transitions.
-    // Both default to 0 so on non-Tahoe systems (where isAIEnhancing is always
-    // false) they never change and no overlay is ever visible.
-    @State private var aiGlowOpacity: Double = 0
-    @State private var aiGlowRotation: Double = 0
+    @State private var activeLoad: UUID?
 
     // Distress mode: tracks when a metric has been pinned near its ceiling long
     // enough to warrant a humorous "help me" takeover insight.
@@ -151,6 +147,10 @@ struct HardwareInsightsCard: View {
     private var refreshMinuteToken: Int {
         Int(refreshAnchor.timeIntervalSince1970 / 60)
     }
+    private var loadKey: String {
+        guard !isCollapsed || activeFocusID == focusID else { return "collapsed" }
+        return "\(selectedWindow.rawValue)-\(refreshMinuteToken)-\(topAppRows.isEmpty)-\(primaryGPUID ?? "")-\(hasNeuralEngine)"
+    }
     private var copywriter: HardwareInsightCopywriter {
         HardwareInsightCopywriter(window: selectedWindow)
     }
@@ -192,14 +192,14 @@ struct HardwareInsightsCard: View {
         Group {
             if #available(macOS 12, *) {
                 baseCard
-                    .task(id: "\(selectedWindow.rawValue)-\(refreshMinuteToken)-\(topAppRows.isEmpty ? 0 : 1)") {
+                    .task(id: loadKey) {
                         await reloadInsights()
                     }
             } else {
                 baseCard
                     .onAppear { Task { await reloadInsights() } }
-                    .onChange(of: selectedWindow) { _ in Task { await reloadInsights() } }
-                    .onChange(of: refreshMinuteToken) { _ in Task { await reloadInsights() } }
+                    .onChange(of: loadKey) { _ in Task { await reloadInsights() } }
+                    .onDisappear { activeLoad = nil }
             }
         }
     }
@@ -230,10 +230,11 @@ struct HardwareInsightsCard: View {
             ThemeRoundedRectangle(cornerRadius: scaledCornerRadius).themed()
         )
         .clipped()
-        // AI glow border — rendered OUTSIDE .clipped() so the soft halo is
-        // not cut off at the card edge. Invisible (opacity 0) until the LLM
-        // enhancement pass runs; fades out automatically when complete.
-        .overlay(aiGlowBorder)
+        .overlay(Group {
+            if isAIEnhancing && !isCollapsed {
+                aiGlowBorder.transition(.opacity)
+            }
+        })
         .contentShape(Rectangle())
         .simultaneousGesture(
             TapGesture(count: 2).onEnded {
@@ -242,9 +243,6 @@ struct HardwareInsightsCard: View {
                 onFocus(focusState)
             }
         )
-        .onChange(of: isAIEnhancing) { newValue in
-            if newValue { beginAIGlow() } else { endAIGlow() }
-        }
         .onAppear {
             refreshFocusedStateIfNeeded()
         }
@@ -670,10 +668,6 @@ struct HardwareInsightsCard: View {
 
     // MARK: - AI Glow Effect
 
-    /// Two-layer rotating conic gradient border — sharp inner stroke + soft
-    /// outer halo — that briefly animates while Apple Intelligence rewrites
-    /// the insight summaries. Both layers share the same rotation so they
-    /// spin in perfect lockstep.
     private var aiGlowBorder: some View {
         let glowColors: [Color] = [
             Color(red: 0.20, green: 0.60, blue: 1.00),  // blue
@@ -683,12 +677,7 @@ struct HardwareInsightsCard: View {
             Color(red: 0.15, green: 0.85, blue: 1.00),  // cyan
             Color(red: 0.20, green: 0.60, blue: 1.00),  // blue (wrap-around)
         ]
-        let gradient = AngularGradient(
-            colors: glowColors,
-            center: .center,
-            startAngle: .degrees(aiGlowRotation),
-            endAngle: .degrees(aiGlowRotation + 360)
-        )
+        let gradient = AngularGradient(colors: glowColors, center: .center)
 
         return ZStack {
             // Outer soft halo — wide stroke + heavy blur for the "glow" spread
@@ -700,25 +689,7 @@ struct HardwareInsightsCard: View {
                 .stroke(gradient, lineWidth: 1.5)
                 .blur(radius: 1.5)
         }
-        .opacity(aiGlowOpacity)
         .allowsHitTesting(false)
-    }
-
-    private func beginAIGlow() {
-        aiGlowRotation = 0
-        withAnimation(.easeIn(duration: 0.5)) {
-            aiGlowOpacity = 1.0
-        }
-        withAnimation(.linear(duration: 9.0).repeatForever(autoreverses: false)) {
-            aiGlowRotation = 360
-        }
-    }
-
-    private func endAIGlow() {
-        // Fade out gently; the rotation continues invisibly until the next trigger.
-        withAnimation(.easeOut(duration: 1.0)) {
-            aiGlowOpacity = 0
-        }
     }
 
     private func advanceFocus(by delta: Int) {
@@ -733,21 +704,25 @@ struct HardwareInsightsCard: View {
 
     @MainActor
     private func reloadInsights() async {
-        if hasLoadedInsights {
-            do {
-                try await Task.sleep(nanoseconds: 250_000_000)
-            } catch {
-                return
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        activeLoad = id
+        isAIEnhancing = false
+        defer {
+            if activeLoad == id {
+                activeLoad = nil
+                isLoading = false
             }
-            guard !Task.isCancelled else { return }
         }
-        await loadInsights()
+        guard !isCollapsed || activeFocusID == focusID else { return }
+        try? await Task.sleep(nanoseconds: hasLoadedInsights ? 250_000_000 : 100_000_000)
+        guard !Task.isCancelled, activeLoad == id else { return }
+        await loadInsights(id: id)
     }
 
     @MainActor
-    private func loadInsights() async {
+    private func loadInsights(id: UUID) async {
         isLoading = true
-        defer { isLoading = false }
         let hadPriorInsights = hasLoadedInsights
         if !hadPriorInsights {
             sessionStory = nil
@@ -845,7 +820,7 @@ struct HardwareInsightsCard: View {
         let networkNarrativeFacts = await networkNarrativeTask.value
         let powerNarrativeFacts = await powerNarrativeTask.value
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, activeLoad == id else { return }
 
         // Fetch historical comparisons concurrently for system-level metrics
         let cpuComparisonTask = Task {
@@ -895,7 +870,7 @@ struct HardwareInsightsCard: View {
         let diskComp = await diskComparisonTask.value
         let networkComp = await networkComparisonTask.value
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, activeLoad == id else { return }
 
         var sharedStoryFacts = makeSharedStoryFacts(
             cpu: cpu,
@@ -1035,7 +1010,7 @@ struct HardwareInsightsCard: View {
         // Template-pool text is already visible; AI phrases replace it row by row.
         #if canImport(FoundationModels)
         if #available(macOS 26, *) {
-            await enhanceRowsWithAI()
+            await enhanceRowsWithAI(loadID: id)
         }
         #endif
     }
@@ -1043,7 +1018,7 @@ struct HardwareInsightsCard: View {
     #if canImport(FoundationModels)
     @available(macOS 26, *)
     @MainActor
-    private func enhanceRowsWithAI() async {
+    private func enhanceRowsWithAI(loadID: UUID) async {
         guard SystemLanguageModel.default.availability == .available else { return }
         guard !rows.isEmpty, !Task.isCancelled else { return }
 
@@ -1067,9 +1042,11 @@ struct HardwareInsightsCard: View {
         // ── Pass 1: apply any already-cached phrases instantly (no LLM cost) ──
         var indicesNeedingLLM: [Int] = []
         for index in rows.indices {
+            guard !Task.isCancelled, activeLoad == loadID else { return }
             let row = rows[index]
             guard row.aiKind != .none else { continue }
             if let cached = await InsightTextCache.shared.phrase(for: cacheKey(for: row)) {
+                guard !Task.isCancelled, activeLoad == loadID else { return }
                 withAnimation(.easeInOut(duration: 0.35)) {
                     rows[index].headline     = cached.headline
                     rows[index].detail       = cached.detail
@@ -1083,10 +1060,14 @@ struct HardwareInsightsCard: View {
         // ── Pass 2: LLM calls — gated to once per 15 minutes per window ──
         let lastEnhanced = lastAIEnhancementDates[selectedWindow] ?? .distantPast
         guard Date().timeIntervalSince(lastEnhanced) >= 15 * 60 else { return }
-        guard !indicesNeedingLLM.isEmpty, !Task.isCancelled else { return }
+        guard !indicesNeedingLLM.isEmpty, !Task.isCancelled, activeLoad == loadID else { return }
 
         withAnimation(.easeInOut(duration: 0.2)) { isAIEnhancing = true }
-        defer { withAnimation(.easeInOut(duration: 0.2)) { isAIEnhancing = false } }
+        defer {
+            if activeLoad == loadID {
+                withAnimation(.easeInOut(duration: 0.2)) { isAIEnhancing = false }
+            }
+        }
 
         let session = LanguageModelSession(
             instructions: """
@@ -1156,7 +1137,7 @@ struct HardwareInsightsCard: View {
         )
 
         for index in indicesNeedingLLM {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, activeLoad == loadID else { return }
             let row = rows[index]
             let phrase: AIInsightPhrase?
             switch row.aiKind {
@@ -1185,6 +1166,7 @@ struct HardwareInsightsCard: View {
                 phrase = nil
             }
 
+            guard !Task.isCancelled, activeLoad == loadID else { return }
             if let phrase {
                 withAnimation(.easeInOut(duration: 0.35)) {
                     rows[index].headline = phrase.headline

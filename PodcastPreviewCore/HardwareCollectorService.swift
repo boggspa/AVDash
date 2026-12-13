@@ -430,7 +430,8 @@ public final class HardwareCollectorService {
             mediaEngine: MediaEngineStatsSamplerPollingSnapshot(
                 latestCapabilityState: mediaEngineSampler.latestCapabilityState,
                 latestActivitySummary: mediaEngineSampler.latestActivitySummary,
-                recentSessions: mediaEngineSampler.recentSessions
+                recentSessions: mediaEngineSampler.recentSessions,
+                sampleDate: mediaEngineSampler.latestSnapshot?.timestamp
             ),
             power: PowerStatsSamplerPollingSnapshot(
                 latestSystemSnapshot: powerStatsSampler.latestSystemSnapshot,
