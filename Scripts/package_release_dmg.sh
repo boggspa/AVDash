@@ -152,6 +152,7 @@ codesign_item() {
 
 codesign_item_with_empty_entitlements() {
   local item="$1"
+  local identifier="$2"
   local empty_entitlements="${BUILD_ROOT}/empty-entitlements.plist"
 
   if [[ ! -f "${empty_entitlements}" ]]; then
@@ -165,8 +166,13 @@ PLIST
   fi
 
   /usr/bin/codesign --force --timestamp --options runtime \
+    --identifier "${identifier}" \
     --entitlements "${empty_entitlements}" \
     --sign "${DEVELOPER_ID_RESOLVED_IDENTITY}" \
+    "${item}"
+
+  /usr/bin/codesign --verify --strict --all-architectures \
+    -R="anchor apple generic and certificate leaf[subject.OU] = \"${TEAM_ID}\" and identifier \"${identifier}\"" \
     "${item}"
 }
 
@@ -180,19 +186,11 @@ codesign_app_preserving_entitlements() {
 
 sanitize_smappservice_helper_entitlements() {
   local app_path="$1"
-  local helper
-  local helper_names=(
-    "PodcastPreviewHardwareAgent"
-    "com.chrisizatt.PodcastPreview.PowerMetricsService"
-  )
+  local directory="${app_path}/Contents/Library/LaunchServices"
 
   echo "Removing provisioning-profile entitlements from SMAppService daemon tools"
-  for helper in "${helper_names[@]}"; do
-    local helper_path="${app_path}/Contents/Library/LaunchServices/${helper}"
-    if [[ -f "${helper_path}" && -x "${helper_path}" ]]; then
-      codesign_item_with_empty_entitlements "${helper_path}"
-    fi
-  done
+  codesign_item_with_empty_entitlements "${directory}/PodcastPreviewHardwareAgent" "${MAIN_BUNDLE_ID}.HardwareAgent"
+  codesign_item_with_empty_entitlements "${directory}/${MAIN_BUNDLE_ID}.PowerMetricsService" "${MAIN_BUNDLE_ID}.PowerMetricsService"
 
   echo "Refreshing main app signature after helper re-signing"
   codesign_app_preserving_entitlements "${app_path}"

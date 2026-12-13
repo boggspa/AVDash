@@ -11,12 +11,33 @@ import os.log
 
 public final class PowerMetricsServiceRegistrar {
     private static let modernHelperStartupRetryDelays: [TimeInterval] = [0.0, 0.25, 0.75, 1.5, 3.0]
+    private static let registration = Registration()
     private static let legacyHelperStartupRetryDelays: [TimeInterval] = [0.0, 0.25, 0.75, 1.5, 3.0]
     private static let legacyHelperStartupTimeout: TimeInterval = 7.0
 
     private let logger = Logger(subsystem: PowerMetricsServiceConstants.mainAppBundleID, category: "PowerMetricsServiceRegistrar")
 
     public init() {}
+
+    private nonisolated final class Registration: @unchecked Sendable {
+        typealias Completion = (Result<Void, PowerMetricsClientError>) -> Void
+        let queue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.PowerRegistration", qos: .utility)
+        private var callbacks: [Completion] = []
+
+        func begin(_ callback: @escaping Completion) -> Bool {
+            dispatchPrecondition(condition: .onQueue(queue))
+            callbacks.append(callback)
+            return callbacks.count == 1
+        }
+
+        func finish(_ result: Result<Void, PowerMetricsClientError>) {
+            queue.async {
+                let callbacks = self.callbacks
+                self.callbacks.removeAll()
+                callbacks.forEach { $0(result) }
+            }
+        }
+    }
     
     // MARK: - Debug Console Logging
     
@@ -44,7 +65,11 @@ public final class PowerMetricsServiceRegistrar {
 
         // Modern path: macOS 13+
         if #available(macOS 13.0, *) {
-            registerWithSMAppService(forceRefresh: forceRefresh, completion: completion)
+            let registration = Self.registration
+            registration.queue.async {
+                guard registration.begin(completion) else { return }
+                self.registerWithSMAppService(forceRefresh: forceRefresh, completion: registration.finish)
+            }
         }
         // Legacy path: macOS 11-12
         else {
@@ -76,14 +101,16 @@ public final class PowerMetricsServiceRegistrar {
         }
 
         if #available(macOS 13.0, *) {
-            let service = SMAppService.daemon(plistName: PowerMetricsServiceConstants.modernDaemonPlistName)
-            do {
-                try service.unregister()
-                logger.debug("PowerMetricsService daemon unregistered")
-                completion(.success(()))
-            } catch {
-                logger.error("Failed to unregister PowerMetricsService daemon: \(String(describing: error as NSError))")
-                completion(.failure(.connectionFailed))
+            Self.registration.queue.async {
+                let service = SMAppService.daemon(plistName: PowerMetricsServiceConstants.modernDaemonPlistName)
+                do {
+                    try service.unregister()
+                    self.logger.debug("PowerMetricsService daemon unregistered")
+                    completion(.success(()))
+                } catch {
+                    self.logger.error("Failed to unregister PowerMetricsService daemon: \(String(describing: error as NSError))")
+                    completion(.failure(.connectionFailed))
+                }
             }
             return
         }
@@ -147,53 +174,21 @@ public final class PowerMetricsServiceRegistrar {
         completion: @escaping (Result<Void, PowerMetricsClientError>) -> Void
     ) {
         let service = SMAppService.daemon(plistName: PowerMetricsServiceConstants.modernDaemonPlistName)
-        
-        do {
-            // Check current status
-            switch service.status {
-            case .enabled:
-                if forceRefresh {
-                    logger.debug("SMAppService daemon refresh was explicitly requested")
-                    logToConsole("SMAppService daemon refresh was explicitly requested")
-                    refreshModernDaemon(service, completion: completion)
-                    return
-                }
-                logger.debug("SMAppService daemon already enabled, verifying daemon health")
-                logToConsole("SMAppService daemon already enabled, verifying daemon health")
+        if service.status == .enabled {
+            if forceRefresh {
+                refreshModernDaemon(service, completion: completion)
+            } else {
                 verifyEnabledDaemonRegistration(service, completion: completion)
-                return
-            case .requiresApproval:
-                logger.warning("SMAppService requires user approval in System Settings")
-                logToConsole("SMAppService requires user approval in System Settings", level: "WARN")
-                // Still attempt registration to trigger approval dialog
-            case .notRegistered:
-                logger.debug("SMAppService not registered, attempting registration")
-                logToConsole("SMAppService not registered, attempting registration")
-            case .notFound:
-                // App services can report `.notFound` before the first registration record exists
-                // even when the embedded plist is present in the bundle.
-                logger.debug("SMAppService daemon has no existing record yet, attempting registration")
-                logToConsole("SMAppService daemon has no existing record yet, attempting registration")
-            @unknown default:
-                logger.warning("SMAppService unknown status")
-                logToConsole("SMAppService unknown status", level: "WARN")
             }
-            
-            try service.register()
-            logger.debug("Successfully registered daemon via SMAppService")
-            logToConsole("Successfully registered daemon via SMAppService")
-            verifyModernDaemonReachability(completion: completion)
-        } catch {
-            logger.error("Failed to register SMAppService daemon: \(String(describing: error as NSError))")
-            logToConsole("Failed to register SMAppService daemon: \(String(describing: error))", level: "ERROR")
-            completion(.failure(.connectionFailed))
+        } else {
+            installModernDaemon(completion: completion)
         }
     }
 
     /// Fast path used when the UI knows the daemon is waiting on user approval. Re-runs
     /// `register()` to nudge the Background Task Management notification, then returns
     /// immediately so the caller can open System Settings → Login Items. Skips the long
-    /// ping verification loop in `verifyModernDaemonReachability` (which would fail anyway
+    /// health check in `verifyModernDaemonReachability` (which would fail anyway
     /// while approval is pending).
     @available(macOS 13.0, *)
     public func surfaceApprovalPromptIfNeeded() {
@@ -244,7 +239,11 @@ public final class PowerMetricsServiceRegistrar {
         _ service: SMAppService,
         completion: @escaping (Result<Void, PowerMetricsClientError>) -> Void
     ) {
-        DispatchQueue.global(qos: .utility).async {
+        Self.registration.queue.async {
+            guard service.status == .enabled else {
+                completion(.failure(.connectionFailed))
+                return
+            }
             do {
                 try service.unregister()
             } catch {
@@ -252,17 +251,35 @@ public final class PowerMetricsServiceRegistrar {
                 self.logToConsole("Failed to unregister stale daemon record: \(String(describing: error))", level: "WARN")
             }
 
-            do {
-                try service.register()
-                self.logger.debug("Successfully refreshed daemon via SMAppService")
-                self.logToConsole("Successfully refreshed daemon via SMAppService")
-                self.verifyModernDaemonReachability(completion: completion)
-            } catch {
-                self.logger.error("Failed to refresh SMAppService daemon: \(String(describing: error as NSError))")
-                self.logToConsole("Failed to refresh SMAppService daemon: \(String(describing: error))", level: "ERROR")
+            self.installModernDaemon(completion: completion)
+        }
+    }
+
+    @available(macOS 13.0, *)
+    private func installModernDaemon(completion: @escaping (Result<Void, PowerMetricsClientError>) -> Void) {
+        dispatchPrecondition(condition: .onQueue(Self.registration.queue))
+        for delay in Self.modernHelperStartupRetryDelays {
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            let service = SMAppService.daemon(plistName: PowerMetricsServiceConstants.modernDaemonPlistName)
+            let status = service.status
+            if status == .requiresApproval {
+                logger.warning("Power helper requires approval in System Settings")
                 completion(.failure(.connectionFailed))
+                return
+            }
+            do {
+                if status != .enabled { try service.register() }
+                guard service.status != .requiresApproval else {
+                    completion(.failure(.connectionFailed))
+                    return
+                }
+                verifyModernDaemonReachability(completion: completion)
+                return
+            } catch {
+                logger.warning("Power helper registration failed: \(String(describing: error as NSError))")
             }
         }
+        completion(.failure(.connectionFailed))
     }
 
     private func verifyModernDaemonReachability(

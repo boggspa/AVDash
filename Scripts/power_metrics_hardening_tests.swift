@@ -1,6 +1,6 @@
 import Foundation
 import Darwin
-#if !POWER_METRICS_XPC_TESTS && !POWER_METRICS_DAEMON_TESTS
+#if !POWER_METRICS_XPC_TESTS && !POWER_METRICS_DAEMON_TESTS && !POWER_METRICS_REGISTRATION_TESTS
 @testable import PodcastPreviewCore
 #endif
 
@@ -182,6 +182,72 @@ private func runPowerMetricsHardeningTests() throws {
     live.proxy.reply?(Data())
     try require(results.values == [nil, nil], "A timeout must win over a late reply")
     try require(old.invalidations == 1 && replacement.invalidations == 0 && live.invalidations == 1, "Timeout must only retire its original connection")
+}
+#elseif POWER_METRICS_REGISTRATION_TESTS
+private final class SMAppService {
+    enum Status { case enabled, notRegistered, requiresApproval }
+    static let instance = SMAppService()
+    static func daemon(plistName: String) -> SMAppService { instance }
+    var status: Status = .enabled
+    var registrations = 0
+    var removals = 0
+
+    func unregister() throws {
+        removals += 1
+        status = .notRegistered
+    }
+
+    func register() throws {
+        registrations += 1
+        if registrations < 3 { throw TestFailure.failed("Old job is still exiting") }
+        status = .enabled
+    }
+}
+
+private final class PowerMetricsServiceClient {
+    static var healthChecks = 0
+    static var pending: ((PowerMetricsHealthSnapshot?) -> Void)?
+    static let ready = DispatchSemaphore(value: 0)
+
+    func invalidate() {}
+    func ping(completion: @escaping (Bool) -> Void) { preconditionFailure("Unexpected ping") }
+    func fetchHealth(completion: @escaping (PowerMetricsHealthSnapshot?) -> Void) {
+        Self.healthChecks += 1
+        if Self.healthChecks == 1 {
+            Self.pending = completion
+            Self.ready.signal()
+        } else {
+            completion(PowerMetricsHealthSnapshot(isSampling: true))
+        }
+    }
+}
+
+private func runPowerMetricsHardeningTests() throws {
+    let service = SMAppService.instance
+    let done = DispatchSemaphore(value: 0)
+    let previous = try JSONDecoder().decode(PowerMetricsHealthSnapshot.self, from: Data(
+        #"{"isSampling":true,"consecutiveFailureCount":0,"lastPayloadTopLevelKeys":[]}"#.utf8
+    ))
+    func start(expectSuccess: Bool) {
+        PowerMetricsServiceRegistrar().registerIfNeeded { result in
+            precondition(((try? result.get()) != nil) == expectSuccess)
+            done.signal()
+        }
+    }
+    start(expectSuccess: true)
+    try require(PowerMetricsServiceClient.ready.wait(timeout: .now() + 2) == .success, "Missing initial health check")
+    start(expectSuccess: true)
+    PowerMetricsServiceClient.pending?(previous)
+    PowerMetricsServiceClient.pending = nil
+    for _ in 0..<2 {
+        try require(done.wait(timeout: .now() + 4) == .success, "Registration did not finish for both callers")
+    }
+    try require(service.removals == 1 && service.registrations == 3, "Retry registration without repeating removal")
+    try require(PowerMetricsServiceClient.healthChecks == 2, "Use a single pre- and post-upgrade health check")
+    service.status = .requiresApproval
+    start(expectSuccess: false)
+    try require(done.wait(timeout: .now() + 2) == .success, "Approval requirement must stop retries")
+    try require(service.removals == 1 && service.registrations == 3, "Do not modify a service awaiting approval")
 }
 #elseif POWER_METRICS_DAEMON_TESTS
 private enum PowerMetricsServiceConstants {
