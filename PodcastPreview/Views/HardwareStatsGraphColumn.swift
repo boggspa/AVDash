@@ -721,14 +721,8 @@ struct HardwareStatsGraphColumn: View {
     private var networkInterfaceExtraDetailLines: [String] {
         guard let snapshot = networkInterfaceSampler.latestSnapshot else { return [] }
         var lines: [String] = []
-        if let primaryIP = snapshot.primaryInterface?.primaryLocalIP {
-            lines.append("Primary IP: \(primaryIP)")
-        }
         if let subnet = snapshot.primaryInterface?.primarySubnetMask {
             lines.append("Subnet: \(subnet)")
-        }
-        if let mac = snapshot.primaryInterface?.macAddress {
-            lines.append("MAC: \(mac)")
         }
         lines.append("Interfaces: \(snapshot.interfaces.count)")
         lines.append("Active: \(snapshot.interfaces.filter { $0.isActive }.count)")

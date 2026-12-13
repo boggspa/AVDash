@@ -3152,6 +3152,7 @@ private extension HardwareInsightDaypart {
 
 struct NetworkStatsMiniCard: View {
     @Environment(\.appUIScale) private var appUIScale
+    @State private var showNetworkDetails = false
     let networkInterfaceSampler: NetworkInterfaceSampler
     var networkUploadUsage: Float? = nil
     var networkUploadHistory: [Float] = []
@@ -3181,6 +3182,9 @@ struct NetworkStatsMiniCard: View {
 
     private var hasNetworkUsageData: Bool { !networkUploadHistory.isEmpty || networkUploadUsage != nil }
     private var focusID: String { hasNetworkUsageData ? "usage-network-upload" : "network-stats" }
+    private var networkPrivacyAction: String {
+        showNetworkDetails ? "Hide network addresses and search domain" : "Show network addresses and search domain"
+    }
 
     private var networkInterfaceStats: [HardwareGraphFocusStat] {
         guard let snapshot = networkInterfaceSampler.latestSnapshot else { return [] }
@@ -3197,9 +3201,9 @@ struct NetworkStatsMiniCard: View {
     private var networkInterfaceDetailLines: [String] {
         guard let snapshot = networkInterfaceSampler.latestSnapshot else { return [] }
         var lines: [String] = []
-        if let primaryIP = snapshot.primaryInterface?.primaryLocalIP { lines.append("Primary IP: \(primaryIP)") }
+        if showNetworkDetails, let primaryIP = snapshot.primaryInterface?.primaryLocalIP { lines.append("Primary IP: \(primaryIP)") }
         if let subnet = snapshot.primaryInterface?.primarySubnetMask { lines.append("Subnet: \(subnet)") }
-        if let mac = snapshot.primaryInterface?.macAddress { lines.append("MAC: \(mac)") }
+        if showNetworkDetails, let mac = snapshot.primaryInterface?.macAddress { lines.append("MAC: \(mac)") }
         lines.append("Interfaces: \(snapshot.interfaces.count)")
         lines.append("Active: \(snapshot.interfaces.filter { $0.isActive }.count)")
         return lines
@@ -3266,9 +3270,9 @@ struct NetworkStatsMiniCard: View {
                 name: interface.displayName,
                 connectionType: interface.connectionType.rawValue,
                 isActive: interface.isActive,
-                localIP: interface.primaryLocalIP,
+                localIP: showNetworkDetails ? interface.primaryLocalIP : nil,
                 subnetMask: interface.primarySubnetMask,
-                macAddress: interface.macAddress
+                macAddress: showNetworkDetails ? interface.macAddress : nil
             )
         }
 
@@ -3310,6 +3314,7 @@ struct NetworkStatsMiniCard: View {
     }
 
     private var focusRefreshSignature: Int {
+        guard activeFocusID == focusID else { return 0 }
         var hasher = Hasher()
         if let uploadUsage = networkUploadUsage {
             hasher.combine(Int((Double(uploadUsage) * 1000).rounded()))
@@ -3335,12 +3340,25 @@ struct NetworkStatsMiniCard: View {
             .overlay(
                 VStack(alignment: .leading, spacing: scaledRowSpacing) {
                     // Title with network icon on the right
-                    HStack(alignment: .center, spacing: 12 * appUIScale) {
+                    HStack(alignment: .center, spacing: 6 * appUIScale) {
                         Text("Network Stats")
                             .font(.system(size: scaledTitleFontSize, weight: .semibold))
                             .foregroundColor(.primary)
 
                         Spacer(minLength: 4 * appUIScale)
+
+                        Button {
+                            showNetworkDetails.toggle()
+                        } label: {
+                            Image(systemName: showNetworkDetails ? "eye.slash" : "eye")
+                                .font(.system(size: 14 * appUIScale, weight: .medium))
+                                .foregroundColor(showNetworkDetails ? .networkAccentColor : .secondary)
+                                .frame(width: 24 * appUIScale, height: scaledRowHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(networkPrivacyAction))
+                        .help(networkPrivacyAction)
 
                         Image(systemName: "network")
                             .font(.system(size: 24 * appUIScale, weight: .semibold))
@@ -3375,6 +3393,7 @@ struct NetworkStatsMiniCard: View {
                     networkInfoRow(
                         icon: "location",
                         title: "Local IP",
+                        sensitive: true,
                         value: networkInterfaceSampler.primaryInterface?.primaryLocalIP ?? "—"
                     )
 
@@ -3393,6 +3412,7 @@ struct NetworkStatsMiniCard: View {
                     networkInfoRow(
                         icon: "arrow.up.right.and.arrow.down.left.rectangle",
                         title: "Router",
+                        sensitive: true,
                         value: networkInterfaceSampler.primaryInterface?.router ?? "—"
                     )
 
@@ -3402,6 +3422,7 @@ struct NetworkStatsMiniCard: View {
                     networkInfoRow(
                         icon: "server.rack",
                         title: "DNS Servers",
+                        sensitive: true,
                         value: dnsServersText
                     )
 
@@ -3411,6 +3432,7 @@ struct NetworkStatsMiniCard: View {
                     networkInfoRow(
                         icon: "magnifyingglass",
                         title: "Search Domain",
+                        sensitive: true,
                         value: searchDomainText
                     )
 
@@ -3429,6 +3451,7 @@ struct NetworkStatsMiniCard: View {
                     networkInfoRow(
                         icon: "barcode",
                         title: "MAC Address",
+                        sensitive: true,
                         value: networkInterfaceSampler.primaryInterface?.macAddress ?? "—"
                     )
                 }
@@ -3448,9 +3471,13 @@ struct NetworkStatsMiniCard: View {
         .onChange(of: focusRefreshSignature) { _ in
             refreshFocusedStateIfNeeded()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+            showNetworkDetails = false
+        }
+        .onDisappear { showNetworkDetails = false }
     }
 
-    private func networkInfoRow(icon: String, title: String, value: String) -> some View {
+    private func networkInfoRow(icon: String, title: String, sensitive: Bool = false, value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4 * appUIScale) {
             HStack(spacing: 4 * appUIScale) {
                 Image(systemName: icon)
@@ -3463,10 +3490,18 @@ struct NetworkStatsMiniCard: View {
 
             Spacer(minLength: 4 * appUIScale)
 
-            Text(value)
-                .font(.system(size: scaledValueFontSize, weight: .semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
+            Group {
+                if sensitive && !showNetworkDetails && value != "—" {
+                    Text("••••••••••••")
+                        .blur(radius: 3 * appUIScale)
+                        .accessibilityLabel(Text("Hidden"))
+                } else {
+                    Text(value)
+                }
+            }
+            .font(.system(size: scaledValueFontSize, weight: .semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
         }
         .frame(height: scaledRowHeight)
     }
@@ -3499,9 +3534,7 @@ struct NetworkStatsMiniCard: View {
     }
 
     private func refreshFocusedStateIfNeeded() {
-        guard let focusState,
-              focusState.id == activeFocusID,
-              let onFocusedStateChange else { return }
+        guard activeFocusID == focusID, let onFocusedStateChange, let focusState else { return }
         onFocusedStateChange(focusState)
     }
 
