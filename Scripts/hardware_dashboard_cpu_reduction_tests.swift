@@ -93,6 +93,41 @@ private func minimalPollingSnapshot(app: AppStatsSamplerPollingSnapshot) -> Hard
 }
 
 private func runHardwareDashboardCPUReductionTests() throws {
+    let gate = HardwareSampleGate()
+    let queue = DispatchQueue(label: "hardware-tests.delayed-sample")
+    let completed = DispatchSemaphore(value: 0)
+    queue.suspend()
+    for _ in 0..<500 { gate.submit(on: queue) { completed.signal() } }
+    queue.resume()
+    queue.sync {}
+    try require(completed.wait(timeout: .now()) == .success, "First queued sample must run")
+    try require(completed.wait(timeout: .now()) == .timedOut, "Missed ticks must not build a backlog")
+    gate.submit(on: queue) { completed.signal() }
+    try require(completed.wait(timeout: .now() + 1) == .success, "Sampling must resume once the queue drains")
+
+    let candidates = (1...100).map { pid in
+        RunningAppsSampler.Candidate(pid: Int32(pid), cpuPercent: pid == 1 ? 80 : 0,
+                                     ramMB: Double(pid), diskReadMBps: 0, diskWriteMBps: 0)
+    }
+    let selected = RunningAppsSampler.selectCandidates(candidates)
+    try require(selected.count == RunningAppsSampler.topProcessCandidateLimit, "Candidate payload must stay bounded")
+    try require(selected.first?.pid == 100 && selected.last?.pid == 1, "Keep CPU and memory leaders")
+
+    let prior: NetworkStatsSampler.Counters = [1: (100, 500), 2: (80, 30), 3: (600, 200)]
+    let current: NetworkStatsSampler.Counters = [1: (135, 507), 2: (2, 1), 4: (999_999, 1_000_000)]
+    let delta = NetworkStatsSampler.byteDelta(from: prior, to: current)
+    try requireApprox(delta?.read, 35, "Removed, reset and new interfaces must not distort downloads")
+    try requireApprox(delta?.write, 7, "Removed, reset and new interfaces must not distort uploads")
+    try require(NetworkStatsSampler.byteDelta(from: prior, to: [2: (0, 0)]) == nil, "No comparable counters must not report idle")
+    try requireApprox(NetworkStatsSampler.byteDelta(from: prior, to: prior)?.read, 0, "Idle is an observed zero")
+
+    let traffic = HardwareSnapshot(timestamp: Date(timeIntervalSince1970: 12), numericMetrics: [.networkUploadMBps: 3])
+    var merged = HardwareSnapshot(timestamp: Date(timeIntervalSince1970: 10), numericMetrics: [.networkUploadMBps: 1, .networkDownloadMBps: 4])
+    merged.merge(traffic)
+    try require(merged.timestamp == traffic.timestamp, "Merged snapshots must preserve the newest timestamp")
+    try requireApprox(merged.metric(.networkUploadMBps), 3, "More recent upload must replace earlier value")
+    try requireApprox(merged.metric(.networkDownloadMBps), 4, "Partial updates must not discard other metrics")
+
     try require(
         HardwareCollectionProfile.highest([.historyOnly, .toolbar, .dashboard]) == .dashboard,
         "Demand precedence should choose dashboard over toolbar/history"
@@ -185,6 +220,8 @@ private func runHardwareDashboardCPUReductionTests() throws {
     try requireApprox(decodedFrame.pollingSnapshot.app.latestSnapshot?.metric(.appCPUUsageRatio), 0.125, "Dashboard frame should preserve latest app snapshot")
 
     let baselineSignature = HardwareDashboardFrameSignature(snapshot: frame.pollingSnapshot)
+    try require(HardwareDashboardFrameSignature(snapshot: decodedFrame.pollingSnapshot) == baselineSignature,
+                "An unchanged frame must keep its signature through the XPC round trip")
 
     var appChangedSnapshot = frame.pollingSnapshot
     var changedAppLatest = HardwareSnapshot(timestamp: sampleDate.addingTimeInterval(1))
@@ -275,6 +312,16 @@ private func runHardwareDashboardCPUReductionTests() throws {
         HardwareDashboardFrameSignature(snapshot: runningAppsChangedSnapshot) != baselineSignature,
         "Dashboard frame signature should change when Top Apps sidebar rows arrive"
     )
+    var fullList = runningAppsChangedSnapshot
+    let topRow = fullList.runningApps.topRows[0]
+    fullList.runningApps.topRows = Array(repeating: topRow, count: 11)
+    let fullListSignature = HardwareDashboardFrameSignature(snapshot: fullList)
+    fullList.runningApps.topRows[10] = RunningAppsSampler.Row(
+        id: 111, pid: 111, name: "Another App", bundleIdentifier: nil,
+        cpuPercent: 5, ramPercent: 1, ramMB: 32, uptimeSeconds: 5, uptimeText: "0m"
+    )
+    try require(HardwareDashboardFrameSignature(snapshot: fullList) != fullListSignature,
+                "A change below the tenth row must still advance the frame")
 
     var powerChangedSnapshot = frame.pollingSnapshot
     powerChangedSnapshot.power = PowerStatsSamplerPollingSnapshot(

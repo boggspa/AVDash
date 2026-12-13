@@ -273,9 +273,12 @@ public final class MediaEngineStatsSampler: ObservableObject {
     private var timer: DispatchSourceTimer?
     private var isExternallyClocked = false
     private var lastVTProcessSample: [Int32: VTProcessSample] = [:]
-    private var lastSampleDate: Date?
+    private var lastSampleTime: TimeInterval?
+    private var capabilityCache: (value: CapabilitySnapshot, time: TimeInterval)?
+    private var observedSupport = false
     private var lastComputedActivityValue: Float = 0
     private var activitySeriesBuffer = MediaEngineStatsSampler.makeSeries()
+    private let sampleGate = HardwareSampleGate()
     private let samplingQueue = DispatchQueue(label: "MediaEngineStatsSampler.sample", qos: .utility)
 
     private static let samplingIntervalSeconds = 5
@@ -330,10 +333,6 @@ public final class MediaEngineStatsSampler: ObservableObject {
             encoderCPUPercent + decoderCPUPercent
         }
 
-        var hasAnyVTProcess: Bool {
-            (encoderCount + decoderCount) > 0
-        }
-
         var signalValue: Float {
             guard totalCPUPercent > 0 else { return 0 }
             return min(
@@ -353,8 +352,10 @@ public final class MediaEngineStatsSampler: ObservableObject {
     public func start() {
         stop()
         isExternallyClocked = false
-        resetSamplingState()
-        publishBaselineState()
+        samplingQueue.async { [weak self] in
+            self?.resetSamplingState()
+            self?.publishBaselineState()
+        }
 
         let presentationInterval = max(1, HardwareCollectionSettings.collectorIntervalSeconds())
         let timer = DispatchSource.makeTimerSource(queue: samplingQueue)
@@ -374,9 +375,9 @@ public final class MediaEngineStatsSampler: ObservableObject {
         timer?.cancel()
         timer = nil
         isExternallyClocked = false
-        resetSamplingState()
-        DispatchQueue.main.async {
-            self.latestSnapshot = nil
+        samplingQueue.async { [weak self] in
+            self?.resetSamplingState()
+            DispatchQueue.main.async { [weak self] in self?.latestSnapshot = nil }
         }
     }
 
@@ -384,13 +385,15 @@ public final class MediaEngineStatsSampler: ObservableObject {
         timer?.cancel()
         timer = nil
         isExternallyClocked = true
-        resetSamplingState()
-        publishBaselineState()
+        samplingQueue.async { [weak self] in
+            self?.resetSamplingState()
+            self?.publishBaselineState()
+        }
     }
 
     public func triggerTick() {
         guard isExternallyClocked else { return }
-        samplingQueue.async { [weak self] in
+        sampleGate.submit(on: samplingQueue) { [weak self] in
             self?.tick()
         }
     }
@@ -401,19 +404,28 @@ public final class MediaEngineStatsSampler: ObservableObject {
 
     private func resetSamplingState() {
         lastVTProcessSample.removeAll()
-        lastSampleDate = nil
+        lastSampleTime = nil
         lastComputedActivityValue = 0
         activitySeriesBuffer = Self.makeSeries()
     }
 
+    private func currentCapability() -> CapabilitySnapshot {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = capabilityCache, now - cached.time < 300 { return cached.value }
+        let value = Self.detectCapability()
+        observedSupport = observedSupport || value.isSupported
+        capabilityCache = (value, now)
+        return value
+    }
+
     private func publishBaselineState() {
-        let capability = Self.detectCapability()
+        let capability = currentCapability()
         let detectedSupport = capability.isSupported
         let capabilityState = CapabilityState(
             capabilityKind: capability.capabilityKind,
             isSupported: detectedSupport,
-            hasEverDetectedSupport: hasEverDetectedSupport || detectedSupport,
-            shouldShowCard: detectedSupport || hasEverDetectedSupport,
+            hasEverDetectedSupport: observedSupport,
+            shouldShowCard: observedSupport,
             supportsEncode: capability.supportsEncode,
             supportsDecode: capability.supportsDecode,
             supportedEncodeCodecs: capability.supportedEncodeCodecs,
@@ -459,13 +471,13 @@ public final class MediaEngineStatsSampler: ObservableObject {
     }
 
     private func tick() {
-        let now = Date()
-        guard let lastSampleDate else {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let lastSampleTime else {
             sample()
             return
         }
 
-        guard now.timeIntervalSince(lastSampleDate) >= TimeInterval(Self.samplingIntervalSeconds) else {
+        guard now - lastSampleTime >= TimeInterval(Self.samplingIntervalSeconds) else {
             appendHeldHistorySample()
             return
         }
@@ -474,14 +486,15 @@ public final class MediaEngineStatsSampler: ObservableObject {
 
     private func sample() {
         let now = Date()
-        lastSampleDate = now
+        let sampleTime = ProcessInfo.processInfo.systemUptime
+        lastSampleTime = sampleTime
 
-        let capability = Self.detectCapability()
-        let vtProcessActivity = sampleVTProcessActivity(at: now)
+        let capability = currentCapability()
+        let vtProcessActivity = sampleVTProcessActivity(at: sampleTime)
         let activeSessionCount = vtProcessActivity.activeProcessCount
         let observedSessionCount = vtProcessActivity.encoderCount + vtProcessActivity.decoderCount
         let activityState: ActivityState = {
-            guard vtProcessActivity.hasAnyVTProcess else { return .idle }
+            guard activeSessionCount > 0 else { return .idle }
             if activeSessionCount >= 2 || vtProcessActivity.totalCPUPercent >= 1.0 {
                 return .busy
             }
@@ -506,8 +519,8 @@ public final class MediaEngineStatsSampler: ObservableObject {
         let capabilityState = CapabilityState(
             capabilityKind: capability.capabilityKind,
             isSupported: capability.isSupported,
-            hasEverDetectedSupport: hasEverDetectedSupport || capability.isSupported,
-            shouldShowCard: capability.isSupported || hasEverDetectedSupport,
+            hasEverDetectedSupport: observedSupport,
+            shouldShowCard: observedSupport,
             supportsEncode: supportsEncode,
             supportsDecode: supportsDecode,
             supportedEncodeCodecs: capability.supportedEncodeCodecs,
@@ -519,10 +532,10 @@ public final class MediaEngineStatsSampler: ObservableObject {
         let activitySummary = ActivitySummary(
             activityState: activityState,
             activityValue: Double(activityValue),
-            codec: capabilityState.supportedEncodeCodecs.first,
+            codec: nil, // A VT service name does not identify the stream codec.
             recentProcessedFrames: 0,
             retainedSessionCount: observedSessionCount,
-            recentEncoderPathCount: observedSessionCount,
+            recentEncoderPathCount: vtProcessActivity.encoderCount,
             activeSessionCount: activeSessionCount,
             lastMeaningfulActivityDate: activityState == .idle ? nil : now
         )
@@ -534,7 +547,7 @@ public final class MediaEngineStatsSampler: ObservableObject {
                 encoderCount: vtProcessActivity.encoderCount,
                 decoderCount: vtProcessActivity.decoderCount,
                 timestamp: now,
-                codec: capabilityState.supportedEncodeCodecs.first ?? capabilityState.supportedDecodeCodecs.first ?? "Generic Media"
+                codec: ""
             ),
             activityValue: activityValue,
             timestamp: now
@@ -707,10 +720,9 @@ public final class MediaEngineStatsSampler: ObservableObject {
         )
     }
 
-    private func sampleVTProcessActivity(at now: Date) -> VTProcessActivity {
+    private func sampleVTProcessActivity(at nowInterval: TimeInterval) -> VTProcessActivity {
         #if os(macOS)
         let logical = Self.sysctlInt("hw.logicalcpu") ?? Self.sysctlInt("hw.logicalcpu_max") ?? 1
-        let nowInterval = now.timeIntervalSince1970
         let pids = Self.listAllPIDs()
         guard !pids.isEmpty else {
             lastVTProcessSample = [:]

@@ -111,6 +111,7 @@ public final class AppStatsSampler: ObservableObject {
     @Published public private(set) var writeSeries = MetricSeries(key: .appDiskWriteMBps, unit: .megabytesPerSecond)
 
     private var timer: DispatchSourceTimer?
+    private let sampleGate = HardwareSampleGate()
     private let samplingQueue = DispatchQueue(label: "PodcastPreview.AppStatsSampler", qos: .utility)
     private let targetProcessResolver: @Sendable () -> Set<Int32>
     private let targetGPUPercentResolver: @Sendable (Set<Int32>) -> Double?
@@ -164,14 +165,14 @@ public final class AppStatsSampler: ObservableObject {
     }
 
     public func triggerSample() {
-        samplingQueue.async { [weak self] in
+        sampleGate.submit(on: samplingQueue) { [weak self] in
             self?.sample()
         }
     }
 
     private func sample() {
         let sampleDate = Date()
-        let sampleTime = sampleDate.timeIntervalSince1970
+        let sampleTime = ProcessInfo.processInfo.systemUptime
         let currentProcessID = Int32(ProcessInfo.processInfo.processIdentifier)
         let targetPIDs = Set(targetProcessResolver().filter { $0 > 0 })
         let processSnapshots = Dictionary(uniqueKeysWithValues: targetPIDs.compactMap { pid in
@@ -235,36 +236,21 @@ public final class AppStatsSampler: ObservableObject {
                 return (nil, nil)
             }
 
-            let comparablePIDs = processSnapshots.keys.filter { previousSample.processSnapshots[$0] != nil }
-            guard !comparablePIDs.isEmpty else { return (nil, nil) }
-
-            let dt = max(0.001, sampleTime - previousSample.sampleTime)
-            let deltas = comparablePIDs.reduce((read: UInt64(0), write: UInt64(0))) { partialResult, pid in
-                guard let currentSnapshot = processSnapshots[pid],
-                      let previousSnapshot = previousSample.processSnapshots[pid],
-                      let currentReadBytes = currentSnapshot.diskReadBytes,
-                      let currentWriteBytes = currentSnapshot.diskWriteBytes,
-                      let previousReadBytes = previousSnapshot.diskReadBytes,
-                      let previousWriteBytes = previousSnapshot.diskWriteBytes else {
-                    return partialResult
-                }
-
-                let readDelta = currentReadBytes >= previousReadBytes
-                    ? currentReadBytes - previousReadBytes
-                    : 0
-                let writeDelta = currentWriteBytes >= previousWriteBytes
-                    ? currentWriteBytes - previousWriteBytes
-                    : 0
-                return (
-                    read: partialResult.read &+ readDelta,
-                    write: partialResult.write &+ writeDelta
-                )
+            let dt = sampleTime - previousSample.sampleTime
+            guard dt > 0 else { return (nil, nil) }
+            var read = 0.0, write = 0.0
+            var hasCounters = false
+            for (pid, current) in processSnapshots {
+                guard let previous = previousSample.processSnapshots[pid],
+                      let currentRead = current.diskReadBytes, let currentWrite = current.diskWriteBytes,
+                      let previousRead = previous.diskReadBytes, let previousWrite = previous.diskWriteBytes,
+                      currentRead >= previousRead, currentWrite >= previousWrite else { continue }
+                read += Double(currentRead - previousRead)
+                write += Double(currentWrite - previousWrite)
+                hasCounters = true
             }
-
-            return (
-                Double(deltas.read) / dt / 1_048_576.0,
-                Double(deltas.write) / dt / 1_048_576.0
-            )
+            guard hasCounters else { return (nil, nil) }
+            return (read / dt / 1_048_576.0, write / dt / 1_048_576.0)
         }()
 
         if !processSnapshots.isEmpty {
@@ -336,7 +322,7 @@ public final class AppStatsSampler: ObservableObject {
         } else {
             DispatchQueue.main.sync(execute: applyReset)
         }
-        lastSample = nil
+        samplingQueue.async { [weak self] in self?.lastSample = nil }
     }
 
     private static func sysctlInt(_ name: String) -> Int? {
@@ -353,19 +339,24 @@ public final class AppStatsSampler: ObservableObject {
         let taskInfoResult = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskInfoSize)
         guard taskInfoResult == taskInfoSize else { return nil }
 
-        let diskCounters = readProcessDiskIOCounters(pid: pid)
+        let rusage = readProcessRUsage(pid: pid)
+        let physicalFootprint = rusage?.physicalFootprint ?? 0
         return ProcessSnapshot(
             cpuTimeNanoseconds: UInt64(taskInfo.pti_total_user) &+ UInt64(taskInfo.pti_total_system),
-            residentMemoryBytes: UInt64(taskInfo.pti_resident_size),
-            diskReadBytes: diskCounters?.readBytes,
-            diskWriteBytes: diskCounters?.writeBytes
+            residentMemoryBytes: physicalFootprint > 0
+                ? physicalFootprint
+                : UInt64(taskInfo.pti_resident_size),
+            diskReadBytes: rusage?.readBytes,
+            diskWriteBytes: rusage?.writeBytes
         )
         #else
         return nil
         #endif
     }
 
-    private static func readProcessDiskIOCounters(pid: Int32) -> (readBytes: UInt64, writeBytes: UInt64)? {
+    private static func readProcessRUsage(
+        pid: Int32
+    ) -> (physicalFootprint: UInt64, readBytes: UInt64, writeBytes: UInt64)? {
         #if os(macOS)
         var info = rusage_info_v2()
         let result = withUnsafeMutablePointer(to: &info) { infoPointer in
@@ -375,6 +366,7 @@ public final class AppStatsSampler: ObservableObject {
         }
         guard result == 0 else { return nil }
         return (
+            physicalFootprint: info.ri_phys_footprint,
             readBytes: info.ri_diskio_bytesread,
             writeBytes: info.ri_diskio_byteswritten
         )

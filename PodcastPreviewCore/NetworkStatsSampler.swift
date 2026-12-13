@@ -76,12 +76,23 @@ public final class NetworkStatsSampler: ObservableObject {
     @Published public private(set) var sessionDownloadMB: Double = 0
 
     private var timer: DispatchSourceTimer?
-    private struct LastSample {
-        let readBytes: UInt64
-        let writeBytes: UInt64
-        let time: TimeInterval
+    typealias Counters = [UInt16: (read: UInt64, write: UInt64)]
+    private var lastSample: (counters: Counters, time: TimeInterval)?
+
+    // Interfaces can appear, disappear, or reset between polls. Only count
+    // traffic for which we have a comparable baseline on the same interface.
+    static func byteDelta(from previous: Counters, to current: Counters) -> (read: Double, write: Double)? {
+        var read = 0.0, write = 0.0
+        var observed = false
+        for (index, current) in current {
+            guard let old = previous[index], current.read >= old.read, current.write >= old.write else { continue }
+            read += Double(current.read - old.read)
+            write += Double(current.write - old.write)
+            observed = true
+        }
+        return observed ? (read, write) : nil
     }
-    private var lastSample: LastSample?
+
     private static let refreshIntervalSeconds = 2
     static var liveSeriesCapacity: Int {
         HardwareCollectionSettings.liveSeriesCapacity(
@@ -93,11 +104,7 @@ public final class NetworkStatsSampler: ObservableObject {
 
     public func start() {
         #if os(macOS)
-        stop()
-        lastSample = nil
-        readSeries.removeAll()
-        writeSeries.removeAll()
-        sample()
+        initializeForExternalClock()
 
         let interval = Self.refreshIntervalSeconds
         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
@@ -122,82 +129,65 @@ public final class NetworkStatsSampler: ObservableObject {
 
     private func sample() {
         #if os(macOS)
-        let now = Date().timeIntervalSince1970
-        let (totalRead, totalWrite, count) = Self.readRouteStatistics()
-
-        var snapshot = RateSnapshot(
-            totalReadBytes: totalRead,
-            totalWriteBytes: totalWrite,
-            interfaceCount: count
-        )
-
-        if let lastSample = lastSample {
-            let dt = max(0.001, now - lastSample.time)
-            let deltaRead = totalRead >= lastSample.readBytes ? totalRead - lastSample.readBytes : 0
-            let deltaWrite = totalWrite >= lastSample.writeBytes ? totalWrite - lastSample.writeBytes : 0
-
-            snapshot.readMBps = Double(deltaRead) / dt / 1_048_576.0
-            snapshot.writeMBps = Double(deltaWrite) / dt / 1_048_576.0
-        }
-
-        lastSample = LastSample(readBytes: totalRead, writeBytes: totalWrite, time: now)
+        guard let counters = Self.readRouteStatistics() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         let sampleDate = Date()
-
+        let previous = lastSample
+        lastSample = (counters, now)
+        guard let previous, now > previous.time,
+              let delta = Self.byteDelta(from: previous.counters, to: counters) else { return }
+        let seconds = now - previous.time
+        let readMB = delta.read / 1_048_576.0
+        let writeMB = delta.write / 1_048_576.0
+        let snapshot = RateSnapshot(
+            totalReadBytes: counters.values.reduce(0) { $0 &+ $1.read },
+            totalWriteBytes: counters.values.reduce(0) { $0 &+ $1.write },
+            readMBps: readMB / seconds,
+            writeMBps: writeMB / seconds,
+            interfaceCount: counters.count,
+            timestamp: sampleDate
+        )
         DispatchQueue.main.async {
-            self.latestSnapshot = RateSnapshot(
-                totalReadBytes: totalRead,
-                totalWriteBytes: totalWrite,
-                readMBps: snapshot.readMBps,
-                writeMBps: snapshot.writeMBps,
-                interfaceCount: count,
-                timestamp: sampleDate
-            )
+            self.latestSnapshot = snapshot
+            self.sessionDownloadMB += readMB
+            self.sessionUploadMB += writeMB
             self.readText = snapshot.readText
             self.writeText = snapshot.writeText
             self.totalText = snapshot.totalText
-            self.readSeries.append(snapshot.readMBps, at: sampleDate, capacity: Self.liveSeriesCapacity)
-            self.writeSeries.append(snapshot.writeMBps, at: sampleDate, capacity: Self.liveSeriesCapacity)
+            let capacity = Self.liveSeriesCapacity
+            self.readSeries.append(snapshot.readMBps, at: sampleDate, capacity: capacity)
+            self.writeSeries.append(snapshot.writeMBps, at: sampleDate, capacity: capacity)
         }
         #endif
     }
 
     #if os(macOS)
-    private static func readRouteStatistics() -> (read: UInt64, write: UInt64, count: Int) {
+    private static func readRouteStatistics() -> Counters? {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
-        var len: Int = 0
-
-        if sysctl(&mib, 6, nil, &len, nil, 0) < 0 {
-            return (0, 0, 0)
-        }
-
-        let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: len)
+        var len = 0
+        guard sysctl(&mib, 6, nil, &len, nil, 0) == 0, len > 0 else { return nil }
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: len, alignment: MemoryLayout<if_msghdr2>.alignment)
         defer { buffer.deallocate() }
+        guard sysctl(&mib, 6, buffer, &len, nil, 0) == 0 else { return nil }
 
-        if sysctl(&mib, 6, buffer, &len, nil, 0) < 0 {
-            return (0, 0, 0)
-        }
-
-        var totalRead: UInt64 = 0
-        var totalWrite: UInt64 = 0
-        var count = 0
-
+        var counters = Counters()
         var offset = 0
         while offset < len {
-            let ptr = buffer.advanced(by: offset)
-            let ifm = ptr.withMemoryRebound(to: if_msghdr.self, capacity: 1) { $0.pointee }
-
-            let rtm_ifinfo2: Int32 = 0x12
-            if Int32(ifm.ifm_type) == rtm_ifinfo2 {
-                let if2m = ptr.withMemoryRebound(to: if_msghdr2.self, capacity: 1) { $0.pointee }
-                totalRead += if2m.ifm_data.ifi_ibytes
-                totalWrite += if2m.ifm_data.ifi_obytes
-                count += 1
+            // All route messages begin with length, version and type. Some
+            // messages are shorter than if_msghdr and may be unaligned.
+            guard len - offset >= 4 else { return nil }
+            let size = Int(buffer.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            guard size >= 4, size <= len - offset else { return nil }
+            if buffer.load(fromByteOffset: offset + 3, as: UInt8.self) == RTM_IFINFO2 {
+                guard size >= MemoryLayout<if_msghdr2>.size else { return nil }
+                let info = buffer.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+                if Int32(info.ifm_flags) & IFF_LOOPBACK == 0 {
+                    counters[info.ifm_index] = (info.ifm_data.ifi_ibytes, info.ifm_data.ifi_obytes)
+                }
             }
-
-            offset += Int(ifm.ifm_msglen)
+            offset += size
         }
-
-        return (totalRead, totalWrite, count)
+        return counters.isEmpty ? nil : counters
     }
     #endif
 
@@ -277,6 +267,8 @@ public final class NetworkStatsSampler: ObservableObject {
             self.writeText = "—"
             self.totalText = "—"
             self.latestSnapshot = nil
+            self.sessionDownloadMB = 0
+            self.sessionUploadMB = 0
             self.readSeries = MetricSeries(key: .networkDownloadMBps, unit: .megabytesPerSecond)
             self.writeSeries = MetricSeries(key: .networkUploadMBps, unit: .megabytesPerSecond)
             self.pingLatencySeries = MetricSeries(key: .networkPingLatencyMilliseconds, unit: .milliseconds)
@@ -299,6 +291,14 @@ public final class NetworkStatsSampler: ObservableObject {
 }
 
 extension NetworkStatsSampler {
+    var telemetrySnapshot: HardwareSnapshot? {
+        guard let rate = latestSnapshot, let timestamp = rate.timestamp else { return nil }
+        return HardwareSnapshot(timestamp: timestamp, numericMetrics: [
+            .networkDownloadMBps: rate.readMBps,
+            .networkUploadMBps: rate.writeMBps
+        ])
+    }
+
     public var liveSnapshot: NetworkStatsSamplerLiveSnapshot {
         NetworkStatsSamplerLiveSnapshot(
             uploadMBps: latestSnapshot.map { Float($0.writeMBps) },
@@ -315,12 +315,7 @@ extension NetworkStatsSampler {
             downloadSeries: readSeries,
             pingLatencySeries: pingLatencySeries,
             pingPacketLossSeries: pingPacketLossSeries,
-            latestSnapshot: latestSnapshot.map {
-                var snapshot = HardwareSnapshot(timestamp: $0.timestamp ?? Date())
-                snapshot.setMetric(.networkDownloadMBps, value: $0.readMBps)
-                snapshot.setMetric(.networkUploadMBps, value: $0.writeMBps)
-                return snapshot
-            },
+            latestSnapshot: telemetrySnapshot,
             sessionUploadMB: sessionUploadMB,
             sessionDownloadMB: sessionDownloadMB,
             pingTargetLabel: pingTargetLabel,

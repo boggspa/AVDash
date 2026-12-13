@@ -29,6 +29,61 @@ private func plistData(_ root: [String: Any]) throws -> Data {
     try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
 }
 
+private final class DelayedPowerProvider: @unchecked Sendable {
+    typealias Reply = @Sendable (Data?) -> Void
+    private let lock = NSLock()
+    private var requests = [Reply]()
+
+    func fetch(_ reply: @escaping Reply) {
+        lock.lock()
+        defer { lock.unlock() }
+        requests.append(reply)
+    }
+
+    var replies: [Reply] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
+    }
+}
+
+private func waitFor(_ description: String, until condition: () -> Bool) throws {
+    let limit = ProcessInfo.processInfo.systemUptime + 5
+    while !condition() {
+        try require(ProcessInfo.processInfo.systemUptime < limit, "Timed out waiting for \(description)")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+}
+
+private func checkDelayedPowerRequests(payload: Data) throws {
+    let provider = DelayedPowerProvider()
+    let sampler = PowerStatsSampler(powerMetricsProvider: .init { provider.fetch($0) })
+    sampler.initializeForExternalClock()
+    defer { sampler.stop() }
+    try waitFor("first request") { provider.replies.count == 1 }
+    sampler.stop()
+    sampler.initializeForExternalClock()
+    try waitFor("new session") { provider.replies.count == 2 }
+    provider.replies[0](payload)
+    for _ in 0..<50 { sampler.triggerSample() }
+    provider.replies[1](payload)
+    provider.replies[1](nil)
+    try waitFor("live reading") { sampler.sampleStatus == .live }
+    try require(provider.replies.count == 2, "Overlapping ticks should share the in-flight request")
+    try require(sampler.combinedPowerSeries.samples.count == 1, "Late and duplicate replies must be ignored")
+    sampler.triggerSample()
+    try waitFor("failed request") { provider.replies.count == 3 }
+    provider.replies[2](nil)
+    try waitFor("stale reading") { sampler.sampleStatus == .stale }
+    try require(sampler.latestSnapshot?.metric(.combinedPowerWatts) == nil, "Do not store stale power as a measurement")
+    try require(sampler.combinedPowerSeries.latestSample?.value == nil, "A failed sample is a gap")
+    sampler.triggerSample()
+    try waitFor("recovery request") { provider.replies.count == 4 }
+    provider.replies[3](payload)
+    try waitFor("recovered reading") { sampler.sampleStatus == .live }
+    try require(sampler.cumulativeCombinedEnergyWh == 0, "Do not integrate energy across failed samples")
+}
+
 private func runPowerMetricsHardeningTests() throws {
     let appleSilicon = try plistData([
         "processor": [
@@ -52,6 +107,7 @@ private func runPowerMetricsHardeningTests() throws {
     try require(appleReadings?.perCoreFrequenciesHz == [2_064_000_000.0, 2_150_000_000.0, 3_220_000_000.0], "Cluster per-core frequencies should preserve CPU indexes")
     try require(appleReadings?.sampleStatus == .live, "Parsed usable payloads should be live")
     try require(appleReadings?.source == "apple-fixture", "Parsed payload should preserve source")
+    try checkDelayedPowerRequests(payload: appleSilicon)
 
     let intelPackage = try plistData([
         "processor": [

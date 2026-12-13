@@ -4,7 +4,7 @@ import Foundation
 
 /// Static hardware identity record for one GPU device.
 /// Populated once on app launch via system_profiler; not tied to live usage sampling.
-public struct GPUUnitMetadata: Identifiable, Codable, Sendable {
+public struct GPUUnitMetadata: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public var name: String?
     public var vendor: String?

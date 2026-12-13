@@ -1,5 +1,20 @@
 import Foundation
 
+// A slow lookup can outlive several external ticks. Keep only one outstanding
+// request per sampler, without blocking the heartbeat or its other probes.
+final class HardwareSampleGate: Sendable {
+    private let available = DispatchSemaphore(value: 1)
+
+    func submit(on queue: DispatchQueue, _ sample: @escaping () -> Void) {
+        guard available.wait(timeout: .now()) == .success else { return }
+        let work = DispatchWorkItem { [available] in
+            defer { available.signal() }
+            sample()
+        }
+        queue.async(execute: work)
+    }
+}
+
 public enum MetricBucketAggregation: Sendable {
     case latest
     case average
@@ -127,7 +142,7 @@ public struct MetricSeries: Codable, Equatable, Sendable {
     }
 
     public var peakObservedValue: Double? {
-        samples.compactMap(\.value).max()
+        samples.lazy.compactMap(\.value).max()
     }
 
     public func observedValues() -> [Double] {
@@ -140,7 +155,7 @@ public struct MetricSeries: Codable, Equatable, Sendable {
 
     public func recentValues(limit: Int, fillingMissingWith fillValue: Double = 0.0) -> [Double] {
         guard limit > 0 else { return [] }
-        return Array(samples.suffix(limit)).map { $0.value ?? fillValue }
+        return samples.suffix(limit).map { $0.value ?? fillValue }
     }
 
     public func bucketedObservedValues(
@@ -190,20 +205,24 @@ public struct HardwareSnapshot: Codable, Equatable, Sendable {
         numericMetrics[key] = value
     }
 
+    mutating func removeMetric(_ key: HardwareMetricKey) {
+        numericMetrics.removeValue(forKey: key)
+    }
+
     public mutating func setDimension(_ key: HardwareSnapshotDimensionKey, value: String) {
         dimensions[key] = value
     }
 
     public func merging(_ other: HardwareSnapshot) -> HardwareSnapshot {
         var merged = self
-
-        if other.timestamp > merged.timestamp {
-            merged.timestamp = other.timestamp
-        }
-
-        merged.numericMetrics.merge(other.numericMetrics) { _, new in new }
-        merged.dimensions.merge(other.dimensions) { _, new in new }
+        merged.merge(other)
         return merged
+    }
+
+    mutating func merge(_ other: HardwareSnapshot) {
+        timestamp = max(timestamp, other.timestamp)
+        numericMetrics.merge(other.numericMetrics) { _, new in new }
+        dimensions.merge(other.dimensions) { _, new in new }
     }
 }
 
@@ -281,7 +300,7 @@ public struct HardwareDeviceMetricSeries: Codable, Equatable, Sendable {
     }
 
     public var peakObservedValue: Double? {
-        samples.compactMap(\.value).max()
+        samples.lazy.compactMap(\.value).max()
     }
 
     public func observedValues() -> [Double] {

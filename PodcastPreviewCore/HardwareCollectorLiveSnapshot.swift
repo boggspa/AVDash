@@ -55,7 +55,7 @@ public struct HardwareCollectorLiveSnapshot: Codable, Sendable {
     }
 }
 
-public struct HardwareCollectorPollingSnapshot: Codable, Sendable {
+public struct HardwareCollectorPollingSnapshot: Codable, Equatable, Sendable {
     public var status: HardwareCollectorStatusSnapshot
     public var latestTelemetryFrame: HardwareTelemetryFrame
     public var cpu: CPUSamplerPollingSnapshot
@@ -132,7 +132,7 @@ public struct HardwareDashboardFrame: Codable, Sendable {
     }
 }
 
-public struct CPUSamplerPollingSnapshot: Codable, Sendable {
+public struct CPUSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var coreUsages: [Float]
     public var cpuDisplayName: String
     public var efficiencyCoreCount: Int
@@ -154,7 +154,7 @@ public struct CPUSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct ThermalStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct ThermalStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var latestSnapshot: HardwareSnapshot?
 
     public init(latestSnapshot: HardwareSnapshot?) {
@@ -162,7 +162,7 @@ public struct ThermalStatsSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct GPUStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct GPUStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var gpus: [GPUStatsSampler.GPUUnit]
     public var latestDeviceSnapshots: [HardwareDeviceSnapshot]
     public var gpuDisplayName: String
@@ -178,7 +178,7 @@ public struct GPUStatsSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct RAMStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct RAMStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var latestMemorySnapshot: RAMStatsSampler.MemorySnapshot?
     public var latestSnapshot: HardwareSnapshot?
 
@@ -191,7 +191,7 @@ public struct RAMStatsSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct ANEStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct ANEStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var latestStatusSnapshot: ANEStatsSampler.StatusSnapshot?
     public var latestSnapshot: HardwareSnapshot?
 
@@ -204,7 +204,7 @@ public struct ANEStatsSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct DiskIOSamplerPollingSnapshot: Codable, Sendable {
+public struct DiskIOSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var latestSnapshot: HardwareSnapshot?
 
     public init(latestSnapshot: HardwareSnapshot?) {
@@ -212,7 +212,7 @@ public struct DiskIOSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct NetworkStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct NetworkStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var latestSnapshot: HardwareSnapshot?
     public var sessionUploadMB: Double
     public var sessionDownloadMB: Double
@@ -240,7 +240,7 @@ public struct NetworkStatsSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct MediaEngineStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct MediaEngineStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var latestCapabilityState: MediaEngineStatsSampler.CapabilityState?
     public var latestActivitySummary: MediaEngineStatsSampler.ActivitySummary?
     public var recentSessions: [MediaEngineStatsSampler.RecentSession]
@@ -271,7 +271,7 @@ public struct MediaEngineStatsSamplerPollingSnapshot: Codable, Sendable {
     }
 }
 
-public struct PowerStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct PowerStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var latestSystemSnapshot: PowerStatsSampler.SystemSnapshot?
     public var latestReadingsSnapshot: PowerStatsSampler.ReadingsSnapshot?
     public var latestSnapshot: HardwareSnapshot?
@@ -523,7 +523,7 @@ public struct RAMStatsSamplerLiveSnapshot: Codable, Sendable {
     }
 }
 
-public struct StorageStatsSamplerLiveSnapshot: Codable, Sendable {
+public struct StorageStatsSamplerLiveSnapshot: Codable, Equatable, Sendable {
     public var latestCapacitySnapshot: StorageStatsSampler.CapacitySnapshot?
     public var storageLabel: String
     public var storageUsedRatio: Float
@@ -548,7 +548,7 @@ public struct StorageStatsSamplerLiveSnapshot: Codable, Sendable {
     }
 }
 
-public struct AppStatsSamplerPollingSnapshot: Codable, Sendable {
+public struct AppStatsSamplerPollingSnapshot: Codable, Equatable, Sendable {
     public var metrics: AppStatsSampler.Metrics
     public var cpuText: String
     public var memText: String
@@ -711,7 +711,7 @@ public struct AppStatsSamplerLiveSnapshot: Codable, Sendable {
     }
 }
 
-public struct RunningAppsSamplerLiveSnapshot: Codable, Sendable {
+public struct RunningAppsSamplerLiveSnapshot: Codable, Equatable, Sendable {
     public var topRows: [RunningAppsSampler.Row]
 
     public init(topRows: [RunningAppsSampler.Row]) {

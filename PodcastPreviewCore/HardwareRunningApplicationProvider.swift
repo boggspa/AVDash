@@ -40,18 +40,21 @@ public final class HeadlessRunningApplicationProvider: HardwareRunningApplicatio
 
     public func applicationInfo(for pid: Int32) -> HardwareRunningApplicationInfo? {
         guard pid > 0,
-              let executableURL = Self.executableURL(for: pid) else {
+              let path = Self.executablePath(for: pid) else {
             return nil
         }
 
-        let bundleIdentity = cachedBundleIdentity(for: executableURL)
-        let fallbackName = executableURL.lastPathComponent
+        let bundleIdentity = cachedBundleIdentity(for: path)
 
         return HardwareRunningApplicationInfo(
-            localizedName: bundleIdentity.localizedName ?? fallbackName,
+            localizedName: bundleIdentity.localizedName,
             bundleIdentifier: bundleIdentity.bundleIdentifier,
             launchDate: Self.launchDate(for: pid)
         )
+    }
+
+    func bundleIdentifier(forExecutablePath path: String) -> String? {
+        cachedBundleIdentity(for: path).bundleIdentifier
     }
 
     public func processIdentifier(matchingBundleIdentifier bundleIdentifier: String) -> Int32? {
@@ -82,38 +85,35 @@ public final class HeadlessRunningApplicationProvider: HardwareRunningApplicatio
         return bestMatch?.pid
     }
 
-    private func cachedBundleIdentity(for executableURL: URL) -> BundleIdentity {
-        let cacheKey = Self.bundleCacheKey(for: executableURL)
+    private func cachedBundleIdentity(for path: String) -> BundleIdentity {
         lock.lock()
-        if let cached = bundleIdentityCache[cacheKey] {
+        if let cached = bundleIdentityCache[path] {
             lock.unlock()
             return cached
         }
         lock.unlock()
 
-        let resolved = Self.resolveBundleIdentity(for: executableURL)
+        let resolved = Self.resolveBundleIdentity(for: path)
 
         lock.lock()
-        bundleIdentityCache[cacheKey] = resolved
+        if bundleIdentityCache.count >= 4096 { bundleIdentityCache.removeAll(keepingCapacity: true) }
+        bundleIdentityCache[path] = resolved
         lock.unlock()
 
         return resolved
     }
 
-    private static func bundleCacheKey(for executableURL: URL) -> String {
-        bundleURL(containing: executableURL)?.path ?? executableURL.path
-    }
-
-    private static func resolveBundleIdentity(for executableURL: URL) -> BundleIdentity {
-        guard let bundleURL = bundleURL(containing: executableURL),
-              let bundle = Bundle(url: bundleURL) else {
-            return BundleIdentity(localizedName: nil, bundleIdentifier: nil)
+    private static func resolveBundleIdentity(for path: String) -> BundleIdentity {
+        let fallbackName = (path as NSString).lastPathComponent
+        guard let marker = path.range(of: ".app/", options: .backwards),
+              let bundle = Bundle(path: String(path[..<marker.upperBound])) else {
+            return BundleIdentity(localizedName: fallbackName, bundleIdentifier: nil)
         }
 
         let localizedName =
             bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
-            ?? executableURL.deletingPathExtension().lastPathComponent
+            ?? (fallbackName as NSString).deletingPathExtension
 
         return BundleIdentity(
             localizedName: localizedName,
@@ -121,22 +121,11 @@ public final class HeadlessRunningApplicationProvider: HardwareRunningApplicatio
         )
     }
 
-    private static func bundleURL(containing executableURL: URL) -> URL? {
-        var currentURL = executableURL.deletingLastPathComponent()
-        while currentURL.path != "/" && !currentURL.path.isEmpty {
-            if currentURL.pathExtension == "app" {
-                return currentURL
-            }
-            currentURL.deleteLastPathComponent()
-        }
-        return nil
-    }
-
-    private static func executableURL(for pid: Int32) -> URL? {
+    static func executablePath(for pid: Int32) -> String? {
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         guard pathLength > 0 else { return nil }
-        return URL(fileURLWithPath: String(cString: pathBuffer))
+        return String(cString: pathBuffer)
     }
 
     private static func launchDate(for pid: Int32) -> Date? {

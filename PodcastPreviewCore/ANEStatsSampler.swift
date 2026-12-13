@@ -108,8 +108,8 @@ public final class ANEStatsSampler: ObservableObject {
         autoreleaseFrequency: .workItem
     )
     private var previousBusyTime: UInt64?
+    private var previousSampleTime: TimeInterval?
     private var previousPowerMilliwatts: Double = 0.0
-    private var sustainedActiveSeconds: Double = 0.0
     private weak var powerSampler: PowerStatsSampler?
     private var activitySeriesBuffer = ANEStatsSampler.makeActivitySeries()
     private var powerSeriesBuffer = ANEStatsSampler.makePowerSeries()
@@ -176,8 +176,8 @@ public final class ANEStatsSampler: ObservableObject {
         #if os(macOS)
         stop()
         previousBusyTime = nil
+        previousSampleTime = nil
         previousPowerMilliwatts = 0.0
-        sustainedActiveSeconds = 0.0
         activitySeriesBuffer = Self.makeActivitySeries()
         powerSeriesBuffer = Self.makePowerSeries()
         sampleCeilingWatts = 0.5
@@ -197,7 +197,7 @@ public final class ANEStatsSampler: ObservableObject {
             self.latestStatusSnapshot = nil
             self.latestSnapshot = nil
         }
-        sample()
+        sample(observedPowerMilliwatts: nil)
         #endif
     }
 
@@ -206,10 +206,12 @@ public final class ANEStatsSampler: ObservableObject {
         initialize()
 
         let interval = HardwareCollectionSettings.collectorIntervalSeconds()
-        let t = DispatchSource.makeTimerSource(queue: samplingQueue)
+        let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + .seconds(interval), repeating: .seconds(interval))
         t.setEventHandler { [weak self] in
-            self?.sample()
+            guard let self else { return }
+            let power = self.powerSampler?.sampleStatus == .live ? self.powerSampler?.anePowerMilliwatts : nil
+            self.samplingQueue.async { [weak self] in self?.sample(observedPowerMilliwatts: power) }
         }
         t.resume()
         timer = t
@@ -237,21 +239,20 @@ public final class ANEStatsSampler: ObservableObject {
     }
 
     #if os(macOS)
-    func sample() {
+    func sample(observedPowerMilliwatts: Double?) {
         let timestamp = Date()
         let staticInfo = readStaticInfo()
         let busyTime = readBusyTime()
         let clients = readClients()
 
+        let now = ProcessInfo.processInfo.systemUptime
         let busyRatio: Double? = {
-            guard let busyTime else { return nil }
-            guard let previousBusyTime else { return nil }
-
-            let sampleSeconds = HardwareCollectionSettings.collectorIntervalSeconds()
-            let delta = busyTime >= previousBusyTime ? (busyTime - previousBusyTime) : 0
-            let windowNanos = UInt64(sampleSeconds) * 1_000_000_000
-            return windowNanos > 0 ? Double(delta) / Double(windowNanos) : 0
+            guard let busyTime, let previousBusyTime, busyTime >= previousBusyTime,
+                  let previousSampleTime, now > previousSampleTime else { return nil }
+            let secondsBusy = Double(busyTime - previousBusyTime) / 1_000_000_000.0
+            return min(secondsBusy / (now - previousSampleTime), 1)
         }()
+        previousSampleTime = now
 
         let engineStatus: String = {
             guard let busyRatio else { return "Idle" }
@@ -265,10 +266,8 @@ public final class ANEStatsSampler: ObservableObject {
 
         previousBusyTime = busyTime
 
-        let observedPowerMilliwatts = powerSampler?.anePowerMilliwatts
         let anePowerMW = observedPowerMilliwatts ?? 0.0
         let observedPowerWatts = observedPowerMilliwatts.map { $0 / 1000.0 }
-        let sampleSeconds = Double(HardwareCollectionSettings.collectorIntervalSeconds())
         let delta = anePowerMW - previousPowerMilliwatts
         previousPowerMilliwatts = anePowerMW
         let peak = max(anePowerMW, 0.0)
@@ -284,12 +283,10 @@ public final class ANEStatsSampler: ObservableObject {
             activityState = .idle
             activityValue = 0.0
             activityStatusText = "Idle"
-            sustainedActiveSeconds = 0.0
         } else if anePowerWatts < 0.020 {
             activityState = .active
             activityValue = 0.0
             activityStatusText = "Active"
-            sustainedActiveSeconds = 0.0
         } else {
             activityState = .busy
 
@@ -308,10 +305,10 @@ public final class ANEStatsSampler: ObservableObject {
 
             activityValue = Float(graphPercent)
             activityStatusText = "Busy"
-            sustainedActiveSeconds += sampleSeconds
         }
 
-        activitySeriesBuffer.append(Double(activityValue), at: timestamp, capacity: Self.historyCapacity)
+        let observedActivity = observedPowerMilliwatts == nil ? nil : Double(activityValue)
+        activitySeriesBuffer.append(observedActivity, at: timestamp, capacity: Self.historyCapacity)
         powerSeriesBuffer.append(observedPowerWatts, at: timestamp, capacity: Self.historyCapacity)
 
         // Create fresh copies to ensure SwiftUI detects the change on every sample,
@@ -333,7 +330,7 @@ public final class ANEStatsSampler: ObservableObject {
             snapshot.setMetric(.aneCoreCount, value: Double(coreCount))
         }
         snapshot.setMetric(.aneClientCount, value: Double(activityClientCount))
-        snapshot.setMetric(.aneActivityRatio, value: Double(activityValue))
+        if let observedActivity { snapshot.setMetric(.aneActivityRatio, value: observedActivity) }
         if let busyRatio {
             snapshot.setMetric(.aneBusyRatio, value: busyRatio)
         }
@@ -345,7 +342,7 @@ public final class ANEStatsSampler: ObservableObject {
         }
         snapshot.setDimension(.aneEngineStatus, value: engineStatus)
         snapshot.setDimension(.aneActivityStatus, value: activityStatusText)
-        let statusSnapshot = StatusSnapshot(
+        let measurement = StatusSnapshot(
             coreCount: Int(staticInfo.coreCountText),
             architecture: staticInfo.architectureText == "—" ? nil : staticInfo.architectureText,
             engineStatus: engineStatus,
@@ -355,11 +352,14 @@ public final class ANEStatsSampler: ObservableObject {
             activityStatus: activityStatusText,
             currentPowerMilliwatts: anePowerMW,
             powerDeltaMilliwatts: delta,
-            peakPowerMilliwatts: max(peakPowerMilliwatts, peak),
+            peakPowerMilliwatts: peak,
             clientCount: activityClientCount
         )
 
+        let activityHistory = activitySeries.samples.map { Float($0.value ?? 0) }
         DispatchQueue.main.async {
+            var statusSnapshot = measurement
+            statusSnapshot.peakPowerMilliwatts = max(self.peakPowerMilliwatts, peak)
             self.latestStatusSnapshot = statusSnapshot
             self.latestSnapshot = snapshot
             self.activitySeries = activitySeries
@@ -371,7 +371,7 @@ public final class ANEStatsSampler: ObservableObject {
             self.activityState = statusSnapshot.activityState
             self.activityValue = Float(statusSnapshot.activityValue)
             self.statusText = statusSnapshot.statusText
-            self.activityHistory = activitySeries.values().map(Float.init)
+            self.activityHistory = activityHistory
             self.currentPowerMilliwatts = statusSnapshot.currentPowerMilliwatts
             self.powerDeltaMilliwatts = statusSnapshot.powerDeltaMilliwatts
 
@@ -483,9 +483,10 @@ public final class ANEStatsSampler: ObservableObject {
         }
         defer { IOObjectRelease(iterator) }
 
-        var child = IOIteratorNext(iterator)
         var childCount = 0
-        while child != 0 {
+        while true {
+            let child = IOIteratorNext(iterator)
+            guard child != 0 else { break }
             defer { IOObjectRelease(child) }
             childCount += 1
 
@@ -505,8 +506,6 @@ public final class ANEStatsSampler: ObservableObject {
                     processNames.append(processName)
                 }
             }
-
-            child = IOIteratorNext(iterator)
         }
 
         #if DEBUG && !HARDWARE_JOBBLESS_EMBEDS_CORE

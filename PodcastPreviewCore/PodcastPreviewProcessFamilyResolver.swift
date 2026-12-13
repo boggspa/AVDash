@@ -8,10 +8,10 @@ import libproc
 #endif
 
 public enum PodcastPreviewProcessFamilyResolver {
-    private static let bundleIdentifierPrefix = "com.chrisizatt.PodcastPreview"
+    private static let bundleIdentifierPrefix = HardwareMonitoringServiceConstants.mainAppBundleID.lowercased()
     private static let executableNamePrefixes: [String] = [
-        "PodcastPreview",
-        "com.chrisizatt.PodcastPreview."
+        "podcastpreview",
+        bundleIdentifierPrefix + "."
     ]
 
     public static func processIdentifiers(
@@ -66,33 +66,27 @@ public enum PodcastPreviewProcessFamilyResolver {
     ) -> Bool {
         guard pid > 0 else { return false }
 
-        let bundleIdentifier = normalizedBundleIdentifier(
-            runningApplicationProvider?.applicationInfo(for: pid)?.bundleIdentifier
-        )
-        if bundleIdentifier == normalizedBundleIdentifier(bundleIdentifierPrefix)
-            || bundleIdentifier.hasPrefix(normalizedBundleIdentifier(bundleIdentifierPrefix) + ".") {
-            return true
+        let path = HeadlessRunningApplicationProvider.executablePath(for: pid)
+        let identifier: String?
+        if let provider = runningApplicationProvider as? HeadlessRunningApplicationProvider {
+            identifier = path.flatMap { provider.bundleIdentifier(forExecutablePath: $0) }
+        } else {
+            identifier = runningApplicationProvider?.applicationInfo(for: pid)?.bundleIdentifier
         }
-
-        guard let executableName = executableName(for: pid)?.lowercased() else {
-            return false
+        if let identifier {
+            let normalized = normalizedBundleIdentifier(identifier)
+            if normalized == bundleIdentifierPrefix || normalized.hasPrefix(bundleIdentifierPrefix + ".") {
+                return true
+            }
         }
-
-        return executableNamePrefixes.contains { prefix in
-            executableName.hasPrefix(prefix.lowercased())
-        }
+        guard let path else { return false }
+        let name = path[(path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.startIndex)...].lowercased()
+        return executableNamePrefixes.contains { name.hasPrefix($0) }
     }
 
     private static func executableName(for pid: Int32) -> String? {
-        guard let executableURL = executableURL(for: pid) else { return nil }
-        return executableURL.lastPathComponent
-    }
-
-    private static func executableURL(for pid: Int32) -> URL? {
-        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-        guard pathLength > 0 else { return nil }
-        return URL(fileURLWithPath: String(cString: pathBuffer))
+        guard let path = HeadlessRunningApplicationProvider.executablePath(for: pid) else { return nil }
+        return (path as NSString).lastPathComponent
     }
 
     private static func listAllPIDs() -> [Int32] {

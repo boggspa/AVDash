@@ -1,6 +1,9 @@
 import Foundation
 import Combine
 import Darwin
+#if os(macOS)
+import IOKit
+#endif
 
 /// Sandbox-safe CPU sampler using Mach APIs (read-only).
 public final class CPUStatsSampler: ObservableObject {
@@ -52,10 +55,6 @@ public final class CPUStatsSampler: ObservableObject {
 
         var displayCount: Int {
             physicalCount > 0 ? physicalCount : logicalCount
-        }
-
-        var activeLogicalCount: Int {
-            logicalCount > 0 ? logicalCount : displayCount
         }
     }
     #endif
@@ -159,7 +158,7 @@ public final class CPUStatsSampler: ObservableObject {
     }
 
     public static func detectPerfLevelClusterCounts() -> (efficiency: Int, performance: Int) {
-        let levels = detectedPerfLevels()
+        let levels = perfLevels
         let efficiency = levels
             .filter { $0.role == .efficiency }
             .reduce(0) { $0 + $1.displayCount }
@@ -186,6 +185,8 @@ public final class CPUStatsSampler: ObservableObject {
 
         return .unknown
     }
+
+    private static let perfLevels = detectedPerfLevels()
 
     private static func detectedPerfLevels() -> [PerfLevelDescriptor] {
         var levels: [PerfLevelDescriptor] = []
@@ -240,35 +241,52 @@ public final class CPUStatsSampler: ObservableObject {
         return levels.sorted { $0.index < $1.index }
     }
 
-    private static func splitCoreUsages(_ usages: [Float]) -> (efficiency: [Float], performance: [Float]) {
-        guard !usages.isEmpty else { return ([], []) }
-        let levels = detectedPerfLevels()
-        guard !levels.isEmpty else { return ([], []) }
-
-        var efficiency: [Float] = []
-        var performance: [Float] = []
-        var cursor = 0
-
-        for level in levels {
-            let remainingCount = usages.count - cursor
-            guard remainingCount > 0 else { break }
-
-            let levelCount = max(0, min(level.activeLogicalCount, remainingCount))
-            guard levelCount > 0 else { continue }
-
-            let slice = Array(usages[cursor..<(cursor + levelCount)])
-            cursor += levelCount
-
-            switch level.role {
-            case .efficiency:
-                efficiency.append(contentsOf: slice)
-            case .performance:
-                performance.append(contentsOf: slice)
-            case .unknown:
-                break
+    // hw.perflevel0 is the fastest cluster, not necessarily logical CPU 0.
+    // Resolve the machine's logical IDs once, outside the sampling hot path.
+    private static let logicalRoles: [Int: PerfLevelRole] = {
+        var result: [Int: PerfLevelRole] = [:]
+        #if arch(arm64)
+        let cpus = IORegistryEntryFromPath(0, "IODeviceTree:/cpus")
+        guard cpus != 0 else { return [:] }
+        defer { IOObjectRelease(cpus) }
+        var iterator: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(cpus, kIODeviceTreePlane, &iterator) == KERN_SUCCESS else { return [:] }
+        defer { IOObjectRelease(iterator) }
+        while true {
+            let cpu = IOIteratorNext(iterator)
+            guard cpu != 0 else { break }
+            defer { IOObjectRelease(cpu) }
+            guard let number = IORegistryEntryCreateCFProperty(cpu, "logical-cpu-id" as CFString, nil, 0)?.takeRetainedValue() as? NSNumber,
+                  let cluster = IORegistryEntryCreateCFProperty(cpu, "cluster-type" as CFString, nil, 0)?.takeRetainedValue() as? Data else { continue }
+            switch cluster.first {
+            case UInt8(ascii: "E"): result[number.intValue] = .efficiency
+            case UInt8(ascii: "P"): result[number.intValue] = .performance
+            default: break
             }
         }
+        #endif
+        return result
+    }()
 
+    static func splitCoreUsages(_ usages: [Float]) -> (efficiency: [Float], performance: [Float]) {
+        let roles = logicalRoles
+        var efficiency: [Float] = []
+        var performance: [Float] = []
+        for (index, usage) in usages.enumerated() {
+            switch roles[index] {
+            case .efficiency: efficiency.append(usage)
+            case .performance: performance.append(usage)
+            case .unknown, nil: break
+            }
+        }
+        // Without logical IDs a homogeneous CPU still has an unambiguous mapping.
+        if roles.isEmpty, perfLevels.count == 1 {
+            switch perfLevels.first?.role {
+            case .efficiency: efficiency = usages
+            case .performance: performance = usages
+            default: break
+            }
+        }
         return (efficiency, performance)
     }
     #endif
@@ -322,18 +340,14 @@ public final class CPUStatsSampler: ObservableObject {
 
         for i in 0..<infoCount {
             let info = cpuLoadInfo[i]
-            let user = Float(info.cpu_ticks.0)
-            let system = Float(info.cpu_ticks.1)
-            let idle = Float(info.cpu_ticks.2)
-            let nice = Float(info.cpu_ticks.3)
-
-            if previousInfo.indices.contains(i) {
+            if hasCompleteBaseline {
                 let prev = previousInfo[i]
-
-                let deltaUser = user - Float(prev.cpu_ticks.0)
-                let deltaSystem = system - Float(prev.cpu_ticks.1)
-                let deltaIdle = idle - Float(prev.cpu_ticks.2)
-                let deltaNice = nice - Float(prev.cpu_ticks.3)
+                // Subtract before conversion so a long uptime cannot round
+                // away individual ticks. Mach's 32-bit tick counters can wrap.
+                let deltaUser = Float(info.cpu_ticks.0 &- prev.cpu_ticks.0)
+                let deltaSystem = Float(info.cpu_ticks.1 &- prev.cpu_ticks.1)
+                let deltaIdle = Float(info.cpu_ticks.2 &- prev.cpu_ticks.2)
+                let deltaNice = Float(info.cpu_ticks.3 &- prev.cpu_ticks.3)
                 let deltaTotal = deltaUser + deltaSystem + deltaIdle + deltaNice
 
                 aggregateDeltaUser += max(deltaUser, 0)
@@ -372,17 +386,18 @@ public final class CPUStatsSampler: ObservableObject {
             perCoreUsageSeriesBuffers = rebuilt
         }
 
+        let capacity = historyLength
         for index in usages.indices {
             perCoreUsageSeriesBuffers[index].append(
                 hasCompleteBaseline ? Double(usages[index]) : nil,
                 at: timestamp,
-                capacity: historyLength
+                capacity: capacity
             )
         }
 
-        totalUsageSeriesBuffer.append(hasCompleteBaseline ? total.map(Double.init) : nil, at: timestamp, capacity: historyLength)
-        efficiencyUsageSeriesBuffer.append(hasCompleteBaseline ? efficiencyTotal.map(Double.init) : nil, at: timestamp, capacity: historyLength)
-        performanceUsageSeriesBuffer.append(hasCompleteBaseline ? performanceTotal.map(Double.init) : nil, at: timestamp, capacity: historyLength)
+        totalUsageSeriesBuffer.append(hasCompleteBaseline ? total.map(Double.init) : nil, at: timestamp, capacity: capacity)
+        efficiencyUsageSeriesBuffer.append(hasCompleteBaseline ? efficiencyTotal.map(Double.init) : nil, at: timestamp, capacity: capacity)
+        performanceUsageSeriesBuffer.append(hasCompleteBaseline ? performanceTotal.map(Double.init) : nil, at: timestamp, capacity: capacity)
 
         let perCoreSeries = perCoreUsageSeriesBuffers
         let totalSeries = totalUsageSeriesBuffer
@@ -415,6 +430,9 @@ public final class CPUStatsSampler: ObservableObject {
             }
         }
 
+        let totalHistory = totalSeries.samples.map { Float($0.value ?? 0) }
+        let efficiencyHistory = efficiencySeries.samples.map { Float($0.value ?? 0) }
+        let performanceHistory = performanceSeries.samples.map { Float($0.value ?? 0) }
         DispatchQueue.main.async {
             self.latestSnapshot = snapshot
             self.perCoreUsageSeries = perCoreSeries
@@ -428,9 +446,9 @@ public final class CPUStatsSampler: ObservableObject {
             self.idleUsage = idleTotal
             self.efficiencyUsage = efficiencyTotal
             self.performanceUsage = performanceTotal
-            self.usageHistory = totalSeries.values().map(Float.init)
-            self.efficiencyHistory = efficiencySeries.values().map(Float.init)
-            self.performanceHistory = performanceSeries.values().map(Float.init)
+            self.usageHistory = totalHistory
+            self.efficiencyHistory = efficiencyHistory
+            self.performanceHistory = performanceHistory
         }
     }
     #endif

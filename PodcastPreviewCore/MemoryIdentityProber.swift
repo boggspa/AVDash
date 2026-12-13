@@ -3,7 +3,7 @@ import Foundation
 // MARK: - MemoryModule
 
 /// Individual memory module record (e.g., a DIMM). Used on Intel Macs with modular memory.
-public struct MemoryModule: Identifiable, Codable, Sendable {
+public struct MemoryModule: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let size: String?
     public let type: String?
@@ -38,7 +38,7 @@ public struct MemoryModule: Identifiable, Codable, Sendable {
 
 /// Static hardware identity record for memory configuration.
 /// Populated once on app launch via system_profiler; not tied to live usage sampling.
-public struct MemoryUnitMetadata: Identifiable, Codable, Sendable {
+public struct MemoryUnitMetadata: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let totalMemory: String?
     public let architecture: String?      // Unified / DIMM / SODIMM / Unknown

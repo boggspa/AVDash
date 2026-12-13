@@ -10,7 +10,7 @@ import IOKit.graphics
 /// Publishes one entry per physical GPU (best-effort grouping).
 public final class GPUStatsSampler: ObservableObject {
 
-    public struct GPUUnit: Identifiable, Codable, Sendable {
+    public struct GPUUnit: Identifiable, Codable, Equatable, Sendable {
         public let id: String              // stable-ish IORegistry path of the parent PCI device
         public var name: String
         public var usage: Float?

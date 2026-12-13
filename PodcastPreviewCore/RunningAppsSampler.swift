@@ -14,7 +14,7 @@ public final class RunningAppsSampler: ObservableObject {
         HardwareCollectionSettings.collectorIntervalSeconds()
     }
 
-    public struct Row: Identifiable, Codable, Sendable {
+    public struct Row: Identifiable, Codable, Equatable, Sendable {
         public let id: Int32
         public let pid: Int32
         public let name: String
@@ -91,7 +91,16 @@ public final class RunningAppsSampler: ObservableObject {
     @Published public private(set) var topRows: [Row] = []
 
     private var timer: DispatchSourceTimer?
+    private let sampleGate = HardwareSampleGate()
     private let samplingQueue = DispatchQueue(label: "PodcastPreview.RunningAppsSampler", qos: .utility)
+    struct Candidate {
+        let pid: Int32
+        let cpuPercent: Double
+        let ramMB: Double
+        let diskReadMBps: Double
+        let diskWriteMBps: Double
+    }
+
     private struct SampleState {
         let cpuNS: UInt64
         let diskReadBytes: UInt64?
@@ -138,14 +147,14 @@ public final class RunningAppsSampler: ObservableObject {
 
     public func triggerSample() {
         #if os(macOS)
-        samplingQueue.async { [weak self] in
+        sampleGate.submit(on: samplingQueue) { [weak self] in
             self?.sample()
         }
         #endif
     }
 
     private func initializeSamplingState() {
-        lastSample = [:]
+        samplingQueue.async { [weak self] in self?.lastSample = [:] }
         DispatchQueue.main.async {
             self.topRows = []
         }
@@ -153,7 +162,7 @@ public final class RunningAppsSampler: ObservableObject {
 
     private func sample() {
         #if os(macOS)
-        let now = Date().timeIntervalSince1970
+        let now = ProcessInfo.processInfo.systemUptime
         let selfPID = Int32(ProcessInfo.processInfo.processIdentifier)
         let physicalBytes = ProcessInfo.processInfo.physicalMemory
         let logical = Self.sysctlInt("hw.logicalcpu") ?? Self.sysctlInt("hw.logicalcpu_max") ?? 1
@@ -166,8 +175,8 @@ public final class RunningAppsSampler: ObservableObject {
             return
         }
 
-        var rows: [Row] = []
-        rows.reserveCapacity(32)
+        var candidates: [Candidate] = []
+        candidates.reserveCapacity(pids.count)
         var sampledPIDs = Set<Int32>()
 
         for pid in pids {
@@ -176,12 +185,11 @@ public final class RunningAppsSampler: ObservableObject {
 
             sampledPIDs.insert(pid)
 
-            let rss = Double(taskInfo.resident)
-            let ramPercent = physicalBytes > 0 ? (rss / Double(physicalBytes)) * 100.0 : 0
-            let ramMB = rss / 1_048_576.0
+            let memoryBytes = Double(taskInfo.physicalFootprint)
+            let ramMB = memoryBytes / 1_048_576.0
 
             let cpuNS = taskInfo.userNS &+ taskInfo.systemNS
-            let diskCounters = Self.readDiskIOCounters(pid: pid)
+            let diskCounters = taskInfo.diskCounters
             let previousSample = lastSample[pid]
             var cpuPercent: Double = 0
             if let previousSample {
@@ -215,77 +223,60 @@ public final class RunningAppsSampler: ObservableObject {
                 time: now
             )
 
-            let applicationInfo = runningApplicationProvider?.applicationInfo(for: pid)
-            let name = applicationInfo?.localizedName
-                ?? applicationInfo?.bundleIdentifier
-                ?? "PID \(pid)"
-            let uptimeSeconds = Self.uptimeSeconds(since: applicationInfo?.launchDate)
-            let uptimeText = Self.formatUptime(seconds: uptimeSeconds)
-
-            rows.append(Row(
-                id: pid,
-                pid: pid,
-                name: name,
-                bundleIdentifier: applicationInfo?.bundleIdentifier,
-                cpuPercent: max(0, cpuPercent),
-                ramPercent: max(0, ramPercent),
-                ramMB: max(0, ramMB),
-                uptimeSeconds: uptimeSeconds,
-                uptimeText: uptimeText,
-                diskReadMBps: max(0, diskRates.read),
-                diskWriteMBps: max(0, diskRates.write)
+            candidates.append(Candidate(
+                pid: pid, cpuPercent: cpuPercent, ramMB: ramMB,
+                diskReadMBps: diskRates.read, diskWriteMBps: diskRates.write
             ))
         }
-
         lastSample = lastSample.filter { sampledPIDs.contains($0.key) }
 
-        let cpuRankedRows = rows.sorted {
-            if $0.cpuPercent == $1.cpuPercent { return $0.ramPercent > $1.ramPercent }
-            return $0.cpuPercent > $1.cpuPercent
+        // Resolve names, bundles and launch dates only for rows we will send.
+        let top = Self.selectCandidates(candidates).map { candidate in
+            let pid = candidate.pid
+            let info = runningApplicationProvider?.applicationInfo(for: pid)
+            let uptime = Self.uptimeSeconds(since: info?.launchDate)
+            return Row(
+                id: pid, pid: pid,
+                name: info?.localizedName ?? info?.bundleIdentifier ?? "PID \(pid)",
+                bundleIdentifier: info?.bundleIdentifier,
+                cpuPercent: candidate.cpuPercent,
+                ramPercent: physicalBytes > 0 ? candidate.ramMB * 1_048_576 / Double(physicalBytes) * 100 : 0,
+                ramMB: candidate.ramMB,
+                uptimeSeconds: uptime, uptimeText: Self.formatUptime(seconds: uptime),
+                diskReadMBps: candidate.diskReadMBps, diskWriteMBps: candidate.diskWriteMBps
+            )
         }
-        let ramRankedRows = rows.sorted {
-            if $0.ramPercent == $1.ramPercent {
-                if $0.ramMB == $1.ramMB {
-                    return $0.cpuPercent > $1.cpuPercent
-                }
-                return $0.ramMB > $1.ramMB
-            }
-            return $0.ramPercent > $1.ramPercent
-        }
-
-        var candidateRowsByPID: [Int32: Row] = [:]
-        candidateRowsByPID.reserveCapacity(Self.topProcessCandidateLimit * 2)
-        for row in cpuRankedRows.prefix(Self.topProcessCandidateLimit) {
-            candidateRowsByPID[row.pid] = row
-        }
-        for row in ramRankedRows.prefix(Self.topProcessCandidateLimit) {
-            candidateRowsByPID[row.pid] = row
-        }
-
-        var top = Array(candidateRowsByPID.values)
-        top.sort {
-            if $0.ramPercent == $1.ramPercent {
-                if $0.ramMB == $1.ramMB {
-                    return $0.cpuPercent > $1.cpuPercent
-                }
-                return $0.ramMB > $1.ramMB
-            }
-            return $0.ramPercent > $1.ramPercent
-        }
-        if top.count > Self.topProcessCandidateLimit {
-            top.removeSubrange(Self.topProcessCandidateLimit...)
-        }
-
         DispatchQueue.main.async {
             self.topRows = top
         }
         #endif
     }
 
+    static func selectCandidates(_ candidates: [Candidate]) -> [Candidate] {
+        func memoryOrder(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
+            if lhs.ramMB != rhs.ramMB { return lhs.ramMB > rhs.ramMB }
+            if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
+            return lhs.pid < rhs.pid
+        }
+        let byMemory = candidates.sorted(by: memoryOrder)
+        guard candidates.count > topProcessCandidateLimit else { return byMemory }
+        // Reserve room for the CPU leaders even when they have small footprints.
+        let byCPU = candidates.sorted {
+            $0.cpuPercent != $1.cpuPercent ? $0.cpuPercent > $1.cpuPercent : memoryOrder($0, $1)
+        }
+        var selected = Set(byCPU.prefix(topProcessLimit).map(\.pid))
+        for row in byMemory {
+            if selected.count == topProcessCandidateLimit { break }
+            selected.insert(row.pid)
+        }
+        return byMemory.filter { selected.contains($0.pid) }
+    }
+
     private struct TaskInfo {
         var userNS: UInt64
         var systemNS: UInt64
-        var resident: UInt64
+        var physicalFootprint: UInt64
+        var diskCounters: (readBytes: UInt64, writeBytes: UInt64)?
     }
 
     private static func readTaskInfo(pid: Int32) -> TaskInfo? {
@@ -296,17 +287,25 @@ public final class RunningAppsSampler: ObservableObject {
         let result = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, size)
         guard result == size else { return nil }
 
+        let rusage = readRUsage(pid: pid)
+
+        let physicalFootprint = rusage?.physicalFootprint ?? 0
         return TaskInfo(
             userNS: UInt64(taskInfo.pti_total_user),
             systemNS: UInt64(taskInfo.pti_total_system),
-            resident: UInt64(taskInfo.pti_resident_size)
+            physicalFootprint: physicalFootprint > 0
+                ? physicalFootprint
+                : UInt64(taskInfo.pti_resident_size),
+            diskCounters: rusage.map { ($0.readBytes, $0.writeBytes) }
         )
         #else
         return nil
         #endif
     }
 
-    private static func readDiskIOCounters(pid: Int32) -> (readBytes: UInt64, writeBytes: UInt64)? {
+    private static func readRUsage(
+        pid: Int32
+    ) -> (physicalFootprint: UInt64, readBytes: UInt64, writeBytes: UInt64)? {
         #if os(macOS)
         var info = rusage_info_v2()
         let result = withUnsafeMutablePointer(to: &info) { infoPointer in
@@ -316,6 +315,7 @@ public final class RunningAppsSampler: ObservableObject {
         }
         guard result == 0 else { return nil }
         return (
+            physicalFootprint: info.ri_phys_footprint,
             readBytes: info.ri_diskio_bytesread,
             writeBytes: info.ri_diskio_byteswritten
         )

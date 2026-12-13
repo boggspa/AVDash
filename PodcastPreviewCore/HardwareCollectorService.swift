@@ -10,162 +10,11 @@ import Foundation
 import Darwin
 import IOKit.ps
 
+// Compare the value snapshot itself. Array and dictionary storage is shared
+// until mutation. This also includes changes beyond the first ten processes,
+// network settings, and media updates that keep the same session count.
 struct HardwareDashboardFrameSignature: Equatable {
-    let values: [String]
-
-    init(snapshot: HardwareCollectorPollingSnapshot) {
-        var values: [String] = []
-
-        func append(_ key: String, _ value: String?) {
-            values.append("\(key)=\(value ?? "nil")")
-        }
-
-        func append(_ key: String, _ value: Double?) {
-            append(key, value.map { String(format: "%.6f", $0) })
-        }
-
-        func append(_ key: String, _ value: UInt64?) {
-            append(key, value.map(String.init))
-        }
-
-        func append(_ key: String, _ value: Int?) {
-            append(key, value.map(String.init))
-        }
-
-        func append(_ key: String, _ value: Int64?) {
-            append(key, value.map(String.init))
-        }
-
-        func append(_ key: String, _ value: Float?) {
-            append(key, value.map { String(format: "%.6f", Double($0)) })
-        }
-
-        func append(_ key: String, _ value: Date?) {
-            append(key, value.map { String(format: "%.3f", $0.timeIntervalSinceReferenceDate) })
-        }
-
-        func append(_ key: String, _ value: Bool?) {
-            append(key, value.map { $0 ? "true" : "false" })
-        }
-
-        append("active", snapshot.status.isMonitoringActive)
-        append("profile", snapshot.status.activeProfile.rawValue)
-        append("collectorInterval", snapshot.status.collectorIntervalSeconds)
-        append("telemetry", snapshot.latestTelemetryFrame.timestamp)
-        append("cpu", snapshot.cpu.latestSnapshot?.timestamp)
-        append("thermal", snapshot.thermal.latestSnapshot?.timestamp)
-        append("ram", snapshot.ram.latestSnapshot?.timestamp)
-        append("ane", snapshot.ane.latestSnapshot?.timestamp)
-        append("diskIO", snapshot.diskIO.latestSnapshot?.timestamp)
-        append("network", snapshot.network.latestSnapshot?.timestamp)
-        append("mediaEngineSessions", snapshot.mediaEngine.recentSessions.count)
-
-        let storage = snapshot.storage.latestCapacitySnapshot
-        append("storage.free", storage?.freeBytes)
-        append("storage.used", storage?.usedBytes)
-        append("storage.total", storage?.totalBytes)
-        append("storage.label", snapshot.storage.storageLabel)
-        append("storage.kind", snapshot.storage.storageKindLabel)
-        append("storage.speed", snapshot.storage.storageSpeedLabel)
-        append("storage.health", snapshot.storage.storageHealthLabel)
-
-        let appMetrics = snapshot.app.metrics
-        append("app.cpu", appMetrics.cpuPercent)
-        append("app.memory", appMetrics.residentMemoryBytes)
-        append("app.gpu", appMetrics.gpuPercent)
-        append("app.read", appMetrics.diskReadMBps)
-        append("app.write", appMetrics.diskWriteMBps)
-        append("app.snapshot", snapshot.app.latestSnapshot?.timestamp)
-        append("app.cpuText", snapshot.app.cpuText)
-        append("app.memText", snapshot.app.memText)
-        append("app.gpuText", snapshot.app.gpuText)
-        append("app.readText", snapshot.app.readText)
-        append("app.writeText", snapshot.app.writeText)
-
-        append("running.count", snapshot.runningApps.topRows.count)
-        for row in snapshot.runningApps.topRows.prefix(10) {
-            values.append([
-                "running",
-                String(row.pid),
-                row.name,
-                String(format: "%.3f", row.cpuPercent),
-                String(format: "%.3f", row.ramMB),
-                String(format: "%.3f", row.diskReadMBps),
-                String(format: "%.3f", row.diskWriteMBps)
-            ].joined(separator: ":"))
-        }
-
-        append("gpuClient.count", snapshot.gpuClients?.activeApps.count)
-        if let gpuClients = snapshot.gpuClients {
-            for app in gpuClients.activeApps.prefix(10) {
-                values.append([
-                    "gpuClient",
-                    String(app.pid),
-                    app.name,
-                    String(app.gpuTimeNS),
-                    app.gpuDeltaTimeNS.map(String.init) ?? "nil",
-                    app.isActive ? "active" : "idle"
-                ].joined(separator: ":"))
-            }
-        }
-
-        append("gpuIdentity.count", snapshot.gpuIdentityUnits?.count)
-        if let gpuIdentityUnits = snapshot.gpuIdentityUnits {
-            for unit in gpuIdentityUnits.prefix(8) {
-                let coreCount = unit.coreCount.map(String.init) ?? "nil"
-                let displayCount = unit.connectedDisplayCount.map(String.init) ?? "nil"
-                let parts: [String] = [
-                    "gpuIdentity",
-                    unit.id,
-                    unit.name ?? "nil",
-                    unit.vendor ?? "nil",
-                    unit.bus ?? "nil",
-                    unit.gpuType ?? "nil",
-                    unit.metalFamily ?? "nil",
-                    coreCount,
-                    unit.vramDescription ?? "nil",
-                    displayCount
-                ]
-                values.append(parts.joined(separator: ":"))
-            }
-        }
-
-        let memoryIdentity = snapshot.memoryIdentityUnit
-        append("memoryIdentity.id", memoryIdentity?.id)
-        append("memoryIdentity.total", memoryIdentity?.totalMemory)
-        append("memoryIdentity.arch", memoryIdentity?.architecture)
-        append("memoryIdentity.type", memoryIdentity?.type)
-        append("memoryIdentity.speed", memoryIdentity?.speed)
-        append("memoryIdentity.chip", memoryIdentity?.chip)
-        append("memoryIdentity.model", memoryIdentity?.machineModel)
-
-        let networkInterface = snapshot.networkInterfaceSnapshot
-        append("networkInterface.ip", networkInterface?.ipv4Address)
-        append("networkInterface.router", networkInterface?.routerAddress)
-        append("networkInterface.name", networkInterface?.interfaceName)
-        append("networkInterface.vpn", networkInterface?.isVPNActive)
-
-        let system = snapshot.power.latestSystemSnapshot
-        append("power.uptime", system?.uptimeSeconds)
-        append("power.battery", system?.batteryPercent)
-        append("power.cycles", system?.cycleCount)
-        append("power.processes", system?.processCount)
-
-        let readings = snapshot.power.latestReadingsSnapshot
-        append("power.status", (readings?.sampleStatus ?? snapshot.power.sampleStatus).rawValue)
-        append("power.cpu", readings?.cpuPowerWatts)
-        append("power.gpu", readings?.gpuPowerWatts)
-        append("power.ane", readings?.anePowerWatts)
-        append("power.combined", readings?.combinedPowerWatts)
-        append("power.energy", readings?.cumulativeCombinedEnergyWh)
-        append("power.gpuMHz", readings?.gpuFrequencyMHz)
-        append("power.last", readings?.lastPowerSampleDate ?? snapshot.power.lastPowerSampleDate)
-        append("power.lastUsable", readings?.lastUsablePowerSampleDate ?? snapshot.power.lastUsablePowerSampleDate)
-        append("power.source", readings?.source ?? snapshot.power.source)
-        append("power.failure", readings?.failureReason ?? snapshot.power.failureReason)
-
-        self.values = values
-    }
+    let snapshot: HardwareCollectorPollingSnapshot
 }
 
 @MainActor
@@ -215,21 +64,23 @@ public final class HardwareCollectorService {
     private let processHistoryStore: ProcessHistoryStore
     private let eventStore: HardwareEventStore
     private let environmentObserver: HardwareEnvironmentObserving
-    private let trackedProcessResolver: @Sendable () -> Set<Int32>
+    private let trackedProcesses = TrackedProcesses()
     private let trackedAppGPUUsageResolver: TrackedAppGPUUsageResolver
     private var centralSamplingTimer: DispatchSourceTimer?
     private var centralSamplingGeneration: UInt64 = 0
     private var historyPersistenceTimer: DispatchSourceTimer?
-    private var trackedAppGPURefreshTimer: DispatchSourceTimer?
     private var collectionRecoveryTimer: DispatchSourceTimer?
     private let samplingQueue = DispatchQueue(label: "com.chrisizatt.PodcastPreview.CollectorHeartbeat", qos: .utility)
     private var baseCollectionProfile: HardwareCollectionProfile = .dashboard
     private var activeCollectionProfile: HardwareCollectionProfile = .dashboard
     private var demandProfiles: [UUID: HardwareCollectionProfile] = [:]
-    private var lastSampleDates: [HardwareCollectorSampleGroup: Date] = [:]
+    private var lastSampleTimes: [HardwareCollectorSampleGroup: TimeInterval] = [:]
+    private var sampleInFlight = false
+    private var isSuspendedForSleep = false
+    private var restartAfterSample = false
     private var dashboardFrameSequence: UInt64 = 0
     private var lastDashboardFrameSignature: HardwareDashboardFrameSignature?
-    private var isRecoveringFromCollectionStall = false
+    private var reportedStallTimestamp: Date?
     private var lastObservedThermalLabel: String?
     private var lastObservedPowerSource: String?
     private var lastObservedDisplayCount: Int?
@@ -239,6 +90,31 @@ public final class HardwareCollectorService {
     public private(set) var isHardwareStatsActive = false
     private static let collectionRecoveryWatchdogIntervalSeconds = 30
     private static let collectionStallThresholdMultiplier = 6
+
+    /// App and RAM sampling usually run in the same heartbeat. Reuse one PID
+    /// enumeration even if their utility queues race to request it. GPU attribution
+    /// uses the most recently completed set and never enumerates on the main actor.
+    private final class TrackedProcesses: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastRefresh: TimeInterval?
+        private var pids: Set<Int32> = []
+        private var resolving = false
+
+        func snapshot(refresh: Bool) -> Set<Int32> {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard refresh, !resolving, lastRefresh.map({ now - $0 >= 0.75 }) ?? true else { return pids }
+            resolving = true
+            lock.unlock()
+            let updated = PodcastPreviewProcessFamilyResolver.processIdentifiers()
+            lock.lock()
+            pids = updated
+            lastRefresh = now
+            resolving = false
+            return pids
+        }
+    }
 
     private final class TrackedAppGPUUsageResolver: @unchecked Sendable {
         private let lock = NSLock()
@@ -278,8 +154,8 @@ public final class HardwareCollectorService {
         let database = try! HardwareHistoryDatabase(
             rootURL: resolvedHistoryRootURL
         )
-        let trackedProcessResolver: @Sendable () -> Set<Int32> = {
-            PodcastPreviewProcessFamilyResolver.processIdentifiers()
+        let trackedProcessResolver: @Sendable () -> Set<Int32> = { [trackedProcesses] in
+            trackedProcesses.snapshot(refresh: true)
         }
         let trackedAppGPUUsageResolver = TrackedAppGPUUsageResolver()
         let resolvedRunningApplicationProvider = runningApplicationProvider ?? HeadlessRunningApplicationProvider.shared
@@ -294,7 +170,6 @@ public final class HardwareCollectorService {
         self.ramSampler = RAMStatsSampler(targetProcessResolver: trackedProcessResolver)
         self.storageSampler = StorageStatsSampler()
         self.aneSampler = ANEStatsSampler(powerSampler: powerStatsSampler)
-        self.trackedProcessResolver = trackedProcessResolver
         self.trackedAppGPUUsageResolver = trackedAppGPUUsageResolver
         self.appSampler = AppStatsSampler(
             targetProcessResolver: trackedProcessResolver,
@@ -342,12 +217,19 @@ public final class HardwareCollectorService {
 
     public func startHardwareStatsMonitoring(profile: HardwareCollectionProfile = .dashboard) {
         baseCollectionProfile = profile
-        refreshActiveCollectionProfile(restartTimer: false)
         guard !isHardwareStatsActive else {
             refreshActiveCollectionProfile()
             return
         }
+        // A stop/start can arrive while a slow probe is still mutating its buffers.
+        // Defer reinitialization until that probe has exited the serial queue.
+        guard !sampleInFlight else {
+            restartAfterSample = true
+            return
+        }
+        refreshActiveCollectionProfile(restartTimer: false)
         isHardwareStatsActive = true
+        isSuspendedForSleep = false
 
         // One-time hardware identity probes (run once on launch, cached for app lifetime)
         gpuIdentityProber.start()
@@ -374,16 +256,20 @@ public final class HardwareCollectorService {
         ramSampler.initialize()
         diskIOSampler.initialize()
         aneSampler.initialize()
-        lastSampleDates.removeAll()
+        // Preserve the initial reading and let the media engine take its first
+        // measurement on the next tick after publishing its capability baseline.
+        let now = ProcessInfo.processInfo.systemUptime
+        lastSampleTimes = Dictionary(uniqueKeysWithValues: HardwareCollectorSampleGroup.allCases.map { ($0, now) })
+        lastSampleTimes[.mediaEngine] = nil
         startCollectionRecoveryWatchdog()
         startCentralSamplingTimer()
 
-        startTrackedAppGPUUsageEstimation()
         startHistoryPersistence()
         startEventMonitoring()
     }
 
     public func stopHardwareStatsMonitoring() {
+        restartAfterSample = false
         guard isHardwareStatsActive else { return }
         isHardwareStatsActive = false
         demandProfiles.removeAll()
@@ -391,7 +277,7 @@ public final class HardwareCollectorService {
         activeCollectionProfile = .historyOnly
 
         stopEventMonitoring()
-        stopTrackedAppGPUUsageEstimation()
+        trackedAppGPUUsageResolver.reset()
         stopCollectionRecoveryWatchdog()
         stopCentralSamplingTimer()
 
@@ -413,14 +299,19 @@ public final class HardwareCollectorService {
     }
 
     public var latestTelemetrySnapshot: HardwareSnapshot? {
+        var aneSnapshot = aneSampler.latestSnapshot
+        // The standalone ANE snapshot is derived from an earlier power sample.
+        // The power channel alone owns the current ANE wattage in merged data.
+        aneSnapshot?.removeMetric(.anePowerWatts)
         let snapshots: [HardwareSnapshot] = [
             cpuSampler.latestSnapshot,
             ramSampler.latestSnapshot,
             thermalSampler.latestSnapshot,
             diskIOSampler.latestSnapshot,
+            networkSampler.telemetrySnapshot,
             mediaEngineSampler.latestSnapshot,
+            aneSnapshot,
             powerStatsSampler.latestSnapshot,
-            aneSampler.latestSnapshot,
             appSampler.latestSnapshot
         ]
         .compactMap { $0 }
@@ -428,7 +319,7 @@ public final class HardwareCollectorService {
         guard var merged = snapshots.first else { return nil }
 
         for snapshot in snapshots.dropFirst() {
-            merged = merged.merging(snapshot)
+            merged.merge(snapshot)
         }
 
         return merged
@@ -442,7 +333,7 @@ public final class HardwareCollectorService {
         let snapshot = latestTelemetrySnapshot
         let deviceSnapshots = latestDeviceTelemetrySnapshots
         let timestamps = ([snapshot?.timestamp].compactMap { $0 } + deviceSnapshots.map(\.timestamp))
-        let timestamp = timestamps.max() ?? Date()
+        let timestamp = timestamps.max() ?? .distantPast
 
         return HardwareTelemetryFrame(
             timestamp: timestamp,
@@ -452,8 +343,11 @@ public final class HardwareCollectorService {
     }
 
     public var statusSnapshot: HardwareCollectorStatusSnapshot {
-        let frame = latestTelemetryFrame
-        return HardwareCollectorStatusSnapshot(
+        statusSnapshot(for: latestTelemetryFrame)
+    }
+
+    private func statusSnapshot(for frame: HardwareTelemetryFrame) -> HardwareCollectorStatusSnapshot {
+        HardwareCollectorStatusSnapshot(
             isCollectorInitialized: true,
             isMonitoringActive: isHardwareStatsActive,
             collectorIntervalSeconds: collectorHeartbeatIntervalSeconds(),
@@ -465,9 +359,10 @@ public final class HardwareCollectorService {
     }
 
     public var liveSnapshot: HardwareCollectorLiveSnapshot {
-        HardwareCollectorLiveSnapshot(
-            status: statusSnapshot,
-            latestTelemetryFrame: latestTelemetryFrame,
+        let frame = latestTelemetryFrame
+        return HardwareCollectorLiveSnapshot(
+            status: statusSnapshot(for: frame),
+            latestTelemetryFrame: frame,
             cpu: cpuSampler.liveSnapshot,
             thermal: thermalSampler.liveSnapshot,
             gpu: gpuSampler.liveSnapshot,
@@ -479,15 +374,17 @@ public final class HardwareCollectorService {
             gpuClients: gpuClientsSampler.liveSnapshot,
             diskIO: diskIOSampler.liveSnapshot,
             network: networkSampler.liveSnapshot,
+            networkInterfaceSnapshot: networkInterfaceSampler.latestSnapshot,
             mediaEngine: mediaEngineSampler.liveSnapshot,
             power: powerStatsSampler.liveSnapshot
         )
     }
 
     public var pollingSnapshot: HardwareCollectorPollingSnapshot {
-        HardwareCollectorPollingSnapshot(
-            status: statusSnapshot,
-            latestTelemetryFrame: latestTelemetryFrame,
+        let frame = latestTelemetryFrame
+        return HardwareCollectorPollingSnapshot(
+            status: statusSnapshot(for: frame),
+            latestTelemetryFrame: frame,
             cpu: CPUSamplerPollingSnapshot(
                 coreUsages: cpuSampler.coreUsages,
                 cpuDisplayName: cpuSampler.cpuDisplayName,
@@ -521,13 +418,13 @@ public final class HardwareCollectorService {
                 latestSnapshot: diskIOSampler.latestSnapshot
             ),
             network: NetworkStatsSamplerPollingSnapshot(
-                latestSnapshot: nil,
-                sessionUploadMB: 0,
-                sessionDownloadMB: 0,
-                pingTargetLabel: "—",
-                pingLatencyMilliseconds: nil,
-                pingPacketLossRatio: nil,
-                lastPingSampleDate: nil
+                latestSnapshot: networkSampler.telemetrySnapshot,
+                sessionUploadMB: networkSampler.sessionUploadMB,
+                sessionDownloadMB: networkSampler.sessionDownloadMB,
+                pingTargetLabel: networkSampler.pingTargetLabel,
+                pingLatencyMilliseconds: networkSampler.pingLatencyMilliseconds,
+                pingPacketLossRatio: networkSampler.pingPacketLossRatio,
+                lastPingSampleDate: networkSampler.lastPingSampleDate
             ),
             networkInterfaceSnapshot: networkInterfaceSampler.latestSnapshot,
             mediaEngine: MediaEngineStatsSamplerPollingSnapshot(
@@ -573,44 +470,29 @@ public final class HardwareCollectorService {
         guard resolvedProfile != activeCollectionProfile else { return }
 
         activeCollectionProfile = resolvedProfile
-        lastSampleDates.removeAll()
 
-        guard isHardwareStatsActive, restartTimer else { return }
-        stopCentralSamplingTimer()
-        stopTrackedAppGPUUsageEstimation(resetState: false)
+        guard isHardwareStatsActive, restartTimer, !isSuspendedForSleep else { return }
         startCentralSamplingTimer()
-        startTrackedAppGPUUsageEstimation()
-        samplingQueue.async { [weak self] in
-            self?.sampleCollectors(force: true)
-        }
+        sampleCollectors()
     }
 
     // MARK: - Central Sampling Timer
 
-    /// Drives the collector-owned 1 Hz heartbeat. Simple samplers run directly on this
-    /// timer, while power / network / media keep their sampler-specific queues and
-    /// secondary behavior behind trigger methods.
+    /// Keep scheduling state on the main actor. Dispatch sources coalesce missed
+    /// ticks, and the worker never has more than one outstanding batch.
     private func startCentralSamplingTimer() {
         stopCentralSamplingTimer()
-        guard isHardwareStatsActive else { return }
-
-        centralSamplingGeneration &+= 1
-        scheduleNextSample(generation: centralSamplingGeneration)
-    }
-
-    private func scheduleNextSample(generation: UInt64) {
-        let interval = collectorHeartbeatIntervalSeconds()
-        let timer = DispatchSource.makeTimerSource(queue: samplingQueue)
-        timer.schedule(deadline: .now() + .seconds(interval))
+        guard isHardwareStatsActive, !isSuspendedForSleep else { return }
+        let generation = centralSamplingGeneration
+        let interval = DispatchTimeInterval.seconds(collectorHeartbeatIntervalSeconds())
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(40))
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            guard self.isHardwareStatsActive, self.centralSamplingGeneration == generation else { return }
+            guard let self, self.centralSamplingGeneration == generation else { return }
             self.sampleCollectors()
-            guard self.isHardwareStatsActive, self.centralSamplingGeneration == generation else { return }
-            self.scheduleNextSample(generation: generation)
         }
-        timer.resume()
         centralSamplingTimer = timer
+        timer.resume()
     }
 
     private func stopCentralSamplingTimer() {
@@ -627,72 +509,53 @@ public final class HardwareCollectorService {
         HardwareSamplerCadencePolicy.sampleIntervalSeconds(for: group, profile: activeCollectionProfile)
     }
 
-    private func isSampleDue(_ group: HardwareCollectorSampleGroup, at now: Date, force: Bool) -> Bool {
-        guard !force else { return true }
-        guard let lastSampleDate = lastSampleDates[group] else { return true }
-        return now.timeIntervalSince(lastSampleDate) >= sampleIntervalSeconds(for: group)
-    }
-
-    private func markSampled(_ group: HardwareCollectorSampleGroup, at now: Date) {
-        lastSampleDates[group] = now
-    }
-
-    private func sampleCollectors(force: Bool = false) {
-        guard isHardwareStatsActive else { return }
-
-        let now = Date()
-        if isSampleDue(.cpu, at: now, force: force) {
-            cpuSampler.sample()
-            markSampled(.cpu, at: now)
+    private func sampleCollectors() {
+        guard isHardwareStatsActive, !isSuspendedForSleep, !sampleInFlight else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let due = HardwareCollectorSampleGroup.allCases.filter { group in
+            guard let previous = lastSampleTimes[group] else { return true }
+            // Allow scheduler jitter on the repeating timer while keeping the
+            // power helper strictly rate limited, including across profile changes.
+            let tolerance: TimeInterval = group == .power ? 0 : 0.08
+            return now - previous + tolerance >= sampleIntervalSeconds(for: group)
         }
-        if isSampleDue(.gpu, at: now, force: force) {
-            gpuSampler.sample()
-            markSampled(.gpu, at: now)
-        }
-        if isSampleDue(.ram, at: now, force: force) {
-            ramSampler.sample()
-            markSampled(.ram, at: now)
-        }
-        if isSampleDue(.thermal, at: now, force: force) {
-            thermalSampler.sample()
-            markSampled(.thermal, at: now)
-        }
-        if isSampleDue(.diskIO, at: now, force: force) {
-            diskIOSampler.sample()
-            markSampled(.diskIO, at: now)
-        }
-        if isSampleDue(.ane, at: now, force: force) {
-            aneSampler.sample()
-            markSampled(.ane, at: now)
-        }
-        if isSampleDue(.app, at: now, force: force) {
+        guard !due.isEmpty else { return }
+        for group in due { lastSampleTimes[group] = now }
+        // These triggers only enqueue work on each sampler's own queue. In
+        // particular, never issue a late power trigger from a delayed GPU probe.
+        if due.contains(.power) { powerStatsSampler.triggerSample() }
+        if due.contains(.app) {
+            refreshTrackedAppGPUUsageEstimate()
             appSampler.triggerSample()
-            markSampled(.app, at: now)
         }
-        if isSampleDue(.runningApps, at: now, force: force) {
-            runningAppsSampler.triggerSample()
-            markSampled(.runningApps, at: now)
+        if due.contains(.runningApps) { runningAppsSampler.triggerSample() }
+        if due.contains(.gpuClients) { gpuClientsSampler.triggerSample() }
+        if due.contains(.networkInterface) { networkInterfaceSampler.triggerSample() }
+        if due.contains(.mediaEngine) { mediaEngineSampler.triggerTick() }
+
+        // Take a consistent, main-actor copy. The ANE worker must not race a
+        // simultaneous power publication or count a stale fallback as live.
+        let anePower = powerStatsSampler.sampleStatus == .live ? powerStatsSampler.anePowerMilliwatts : nil
+        sampleInFlight = true
+        let batch = DispatchWorkItem { [weak self, cpuSampler, gpuSampler, ramSampler, thermalSampler,
+                                       diskIOSampler, aneSampler, networkSampler] in
+            if due.contains(.cpu) { cpuSampler.sample() }
+            if due.contains(.ram) { ramSampler.sample() }
+            if due.contains(.thermal) { thermalSampler.sample() }
+            if due.contains(.diskIO) { diskIOSampler.sample() }
+            if due.contains(.network) { networkSampler.triggerSample() }
+            if due.contains(.gpu) { gpuSampler.sample() }
+            if due.contains(.ane) { aneSampler.sample(observedPowerMilliwatts: anePower) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.sampleInFlight = false
+                if self.restartAfterSample {
+                    self.restartAfterSample = false
+                    self.startHardwareStatsMonitoring(profile: self.baseCollectionProfile)
+                }
+            }
         }
-        if isSampleDue(.gpuClients, at: now, force: force) {
-            gpuClientsSampler.triggerSample()
-            markSampled(.gpuClients, at: now)
-        }
-        if isSampleDue(.networkInterface, at: now, force: force) {
-            networkInterfaceSampler.triggerSample()
-            markSampled(.networkInterface, at: now)
-        }
-        if isSampleDue(.power, at: now, force: force) {
-            powerStatsSampler.triggerSample()
-            markSampled(.power, at: now)
-        }
-        if isSampleDue(.network, at: now, force: force) {
-            networkSampler.triggerSample()
-            markSampled(.network, at: now)
-        }
-        if isSampleDue(.mediaEngine, at: now, force: force) {
-            mediaEngineSampler.triggerTick()
-            markSampled(.mediaEngine, at: now)
-        }
+        samplingQueue.async(execute: batch)
     }
 
     private func startCollectionRecoveryWatchdog() {
@@ -716,128 +579,46 @@ public final class HardwareCollectorService {
     private func stopCollectionRecoveryWatchdog() {
         collectionRecoveryTimer?.cancel()
         collectionRecoveryTimer = nil
-        isRecoveringFromCollectionStall = false
+        reportedStallTimestamp = nil
     }
 
     private func checkCollectionHealth() {
-        guard isHardwareStatsActive, !isRecoveringFromCollectionStall else { return }
-
+        guard isHardwareStatsActive, !isSuspendedForSleep else { return }
         let frame = latestTelemetryFrame
         guard !frame.isEmpty else { return }
-
         let ageSeconds = Date().timeIntervalSince(frame.timestamp)
-        let collectorInterval = Double(HardwareCollectionSettings.collectorIntervalSeconds())
-        let stallThreshold = max(
-            Double(Self.collectionRecoveryWatchdogIntervalSeconds),
-            collectorInterval * Double(Self.collectionStallThresholdMultiplier)
-        )
-
-        guard ageSeconds >= stallThreshold else { return }
-
-        Task {
-            await recoverCollectionAfterStall(staleFrameTimestamp: frame.timestamp, ageSeconds: ageSeconds)
-        }
-    }
-
-    private func recoverCollectionAfterStall(staleFrameTimestamp: Date, ageSeconds: TimeInterval) async {
-        guard !isRecoveringFromCollectionStall else { return }
-        isRecoveringFromCollectionStall = true
-
+        let threshold = max(Self.collectionRecoveryWatchdogIntervalSeconds,
+                            collectorHeartbeatIntervalSeconds() * Self.collectionStallThresholdMultiplier)
+        guard ageSeconds >= Double(threshold), reportedStallTimestamp != frame.timestamp else { return }
+        reportedStallTimestamp = frame.timestamp
+        // A delayed probe still owns its buffers. Keep the session and its
+        // history intact. Re-arm only the heartbeat, with no competing timeout
+        // and no extra request if the original batch is still running.
         recordEvent(
             category: .system,
-            type: "collector-recovered",
-            title: "Collector restarted",
-            detail: String(format: "Latest frame at %@ stalled for %.0f seconds; rebuilding the collection pipeline.", String(describing: staleFrameTimestamp), ageSeconds),
-            timestamp: Date(),
-            severity: .highlight
+            type: "collector-stall-warning",
+            title: "Hardware collection delayed",
+            detail: String(format: "Latest sample is %.0f seconds old. Restarting the collection timer.", ageSeconds),
+            severity: .caution
         )
-
-        stopCentralSamplingTimer()
-        stopHistoryPersistence(flushFinalSnapshot: false)
-        stopTrackedAppGPUUsageEstimation(resetState: false)
-
-        storageSampler.start()
-        appSampler.initializeForExternalClock()
-        runningAppsSampler.initializeForExternalClock()
-        gpuClientsSampler.initializeForExternalClock()
-        networkInterfaceSampler.initializeForExternalClock()
-        powerStatsSampler.initializeForExternalClock()
-        mediaEngineSampler.initializeForExternalClock()
-        cpuSampler.initialize()
-        thermalSampler.initialize()
-        gpuSampler.initialize()
-        ramSampler.initialize()
-        diskIOSampler.initialize()
-        aneSampler.initialize()
-
-        // Run one sample on the sampling queue to check if it still hangs,
-        // but don't block the Main Actor indefinitely.
-        let didSample = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            let timer = DispatchSource.makeTimerSource(queue: .main)
-            timer.schedule(deadline: .now() + .seconds(10))
-            timer.setEventHandler {
-                timer.cancel()
-                continuation.resume(returning: false)
-            }
-            timer.resume()
-
-            samplingQueue.async { [weak self] in
-                self?.sampleCollectors(force: true)
-                timer.cancel()
-                continuation.resume(returning: true)
-            }
-        }
-
-        if !didSample {
-            recordEvent(
-                category: .system,
-                type: "collector-stall-warning",
-                title: "Collector still stalled",
-                detail: "A manual sample attempt on the interactive queue also timed out after 10s. The hardware stats may remain stale.",
-                severity: .highlight
-            )
-        }
-
         startCentralSamplingTimer()
-        startTrackedAppGPUUsageEstimation()
-        startHistoryPersistence()
-
-        isRecoveringFromCollectionStall = false
-    }
-
-    private func startTrackedAppGPUUsageEstimation() {
-        stopTrackedAppGPUUsageEstimation(resetState: false)
-        refreshTrackedAppGPUUsageEstimate()
-
-        let interval = Int(max(2, sampleIntervalSeconds(for: .gpuClients)))
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + .seconds(interval), repeating: .seconds(interval))
-        timer.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.refreshTrackedAppGPUUsageEstimate()
-            }
-        }
-        timer.resume()
-        trackedAppGPURefreshTimer = timer
-    }
-
-    private func stopTrackedAppGPUUsageEstimation(resetState: Bool = true) {
-        trackedAppGPURefreshTimer?.cancel()
-        trackedAppGPURefreshTimer = nil
-
-        guard resetState else { return }
-        trackedAppGPUUsageResolver.reset()
+        sampleCollectors()
     }
 
     private func refreshTrackedAppGPUUsageEstimate() {
-        let trackedPIDs = trackedProcessResolver()
+        let trackedPIDs = trackedProcesses.snapshot(refresh: false)
         guard !trackedPIDs.isEmpty else {
             trackedAppGPUUsageResolver.reset()
             return
         }
 
+        let observedUsage = gpuSampler.gpus.compactMap(\.usage)
+        guard !observedUsage.isEmpty else {
+            trackedAppGPUUsageResolver.reset()
+            return
+        }
         let totalGPUUsageRatio = min(
-            gpuSampler.gpus.compactMap(\.usage).reduce(0.0) { partialResult, usage in
+            observedUsage.reduce(0.0) { partialResult, usage in
                 partialResult + Double(usage)
             },
             1.0
@@ -873,12 +654,10 @@ public final class HardwareCollectorService {
         persistCurrentTelemetryFrame()
 
         let interval = Self.historyPersistenceIntervalSeconds
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .seconds(interval), repeating: .seconds(interval))
         timer.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.persistCurrentTelemetryFrame()
-            }
+            self?.persistCurrentTelemetryFrame()
         }
         timer.resume()
         historyPersistenceTimer = timer
@@ -891,12 +670,14 @@ public final class HardwareCollectorService {
         guard flushFinalSnapshot else { return }
         let frame = latestTelemetryFrame
         let estimatedObservedSeconds = Self.historyPersistenceIntervalSeconds
+        let rows = runningAppsSampler.topRows
+        let gpuApps = gpuClientsSampler.activeApps
         Task {
             await historyStore.append(frame, estimatedObservedSeconds: estimatedObservedSeconds)
             await processHistoryStore.append(
                 timestamp: frame.timestamp,
-                apps: runningAppsSampler.topRows,
-                gpuApps: gpuClientsSampler.activeApps,
+                apps: rows,
+                gpuApps: gpuApps,
                 estimatedObservedSeconds: estimatedObservedSeconds
             )
             await historyStore.flush()
@@ -908,12 +689,14 @@ public final class HardwareCollectorService {
         let frame = latestTelemetryFrame
         let estimatedObservedSeconds = Self.historyPersistenceIntervalSeconds
         recordDerivedEvents(at: frame.timestamp)
+        let rows = runningAppsSampler.topRows
+        let gpuApps = gpuClientsSampler.activeApps
         Task {
             await historyStore.append(frame, estimatedObservedSeconds: estimatedObservedSeconds)
             await processHistoryStore.append(
                 timestamp: frame.timestamp,
-                apps: runningAppsSampler.topRows,
-                gpuApps: gpuClientsSampler.activeApps,
+                apps: rows,
+                gpuApps: gpuApps,
                 estimatedObservedSeconds: estimatedObservedSeconds
             )
         }
@@ -970,10 +753,10 @@ public final class HardwareCollectorService {
     /// avoids the "sometimes-collects, sometimes-doesn't" inconsistency caused
     /// by GCD timers being frozen at unpredictable points during sleep.
     private func suspendCollectionForSleep() {
+        isSuspendedForSleep = true
         // Persist whatever we have right now so the pre-sleep edge is clean.
         stopHistoryPersistence(flushFinalSnapshot: true)
         stopCentralSamplingTimer()
-        stopTrackedAppGPUUsageEstimation(resetState: false)
     }
 
     /// Restart sampling after wake. Because hardware state may have changed
@@ -982,9 +765,12 @@ public final class HardwareCollectorService {
     private func resumeCollectionAfterWake() {
         guard isHardwareStatsActive else { return }
 
-        sampleCollectors(force: true)
+        isSuspendedForSleep = false
+        let lastPower = lastSampleTimes[.power]
+        lastSampleTimes.removeAll(keepingCapacity: true)
+        lastSampleTimes[.power] = lastPower
+        sampleCollectors()
         startCentralSamplingTimer()
-        startTrackedAppGPUUsageEstimation()
         startHistoryPersistence()
     }
 

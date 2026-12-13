@@ -22,7 +22,7 @@ public final class DiskIOSampler: ObservableObject {
     private var timer: DispatchSourceTimer?
     private var readSeriesBuffer = DiskIOSampler.makeReadSeries()
     private var writeSeriesBuffer = DiskIOSampler.makeWriteSeries()
-    private var previousStats: (read: UInt64, write: UInt64, timestamp: Date)?
+    private var previousStats: (read: UInt64, write: UInt64, timestamp: TimeInterval)?
 
     private static var ioMainPort: mach_port_t {
         if #available(macOS 12.0, *) {
@@ -106,27 +106,21 @@ public final class DiskIOSampler: ObservableObject {
     func sample() {
         let stats = Self.readBootVolumeDiskIO()
         let now = Date()
+        let sampleTime = ProcessInfo.processInfo.systemUptime
 
         var readSpeedMBps: Double? = nil
         var writeSpeedMBps: Double? = nil
 
-        if let current = stats, let previous = previousStats {
-            let elapsed = now.timeIntervalSince(previous.timestamp)
-            guard elapsed > 0 else { return }
-
-            let readDelta = current.read > previous.read ? current.read - previous.read : 0
-            let writeDelta = current.write > previous.write ? current.write - previous.write : 0
-
-            let readBytesPerSec = Double(readDelta) / elapsed
-            let writeBytesPerSec = Double(writeDelta) / elapsed
-
-            readSpeedMBps = readBytesPerSec / 1_048_576.0
-            writeSpeedMBps = writeBytesPerSec / 1_048_576.0
+        if let current = stats, let previous = previousStats, sampleTime > previous.timestamp {
+            let elapsed = sampleTime - previous.timestamp
+            if current.read >= previous.read {
+                readSpeedMBps = Double(current.read - previous.read) / elapsed / 1_048_576.0
+            }
+            if current.write >= previous.write {
+                writeSpeedMBps = Double(current.write - previous.write) / elapsed / 1_048_576.0
+            }
         }
-
-        if let stats = stats {
-            previousStats = (stats.read, stats.write, now)
-        }
+        previousStats = stats.map { ($0.read, $0.write, sampleTime) }
 
         readSeriesBuffer.append(readSpeedMBps, at: now, capacity: Self.historyCapacity)
         writeSeriesBuffer.append(writeSpeedMBps, at: now, capacity: Self.historyCapacity)
@@ -149,10 +143,10 @@ public final class DiskIOSampler: ObservableObject {
             self.latestSnapshot = latestSnapshot
             self.readSeries = readSeries
             self.writeSeries = writeSeries
-            self.readMBps = readSeries.latestObservedValue.map(Float.init)
-            self.writeMBps = writeSeries.latestObservedValue.map(Float.init)
-            self.readText = Self.formatRate(readSeries.latestObservedValue)
-            self.writeText = Self.formatRate(writeSeries.latestObservedValue)
+            self.readMBps = readSeries.latestSample?.value.map(Float.init)
+            self.writeMBps = writeSeries.latestSample?.value.map(Float.init)
+            self.readText = Self.formatRate(readSeries.latestSample?.value)
+            self.writeText = Self.formatRate(writeSeries.latestSample?.value)
             self.readPeakText = Self.formatPeak(readSeries.peakObservedValue)
             self.writePeakText = Self.formatPeak(writeSeries.peakObservedValue)
             self.readHistory = readHistory
@@ -179,8 +173,9 @@ public final class DiskIOSampler: ObservableObject {
         guard result == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
 
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
             defer { IOObjectRelease(service) }
 
             if let bsdName = searchRegistryProperty(
@@ -194,8 +189,6 @@ public final class DiskIOSampler: ObservableObject {
                     }
                 }
             }
-
-            service = IOIteratorNext(iterator)
         }
 
         return readAllDiskIO()
@@ -237,8 +230,9 @@ public final class DiskIOSampler: ObservableObject {
         guard result == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
 
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
             defer { IOObjectRelease(service) }
 
             let bsdName = copyRegistryProperty(service, key: "BSD Name") as? String
@@ -247,8 +241,6 @@ public final class DiskIOSampler: ObservableObject {
             if isWhole, bsdName == targetBSDName, let stats = readDiskIOStatistics(for: service) {
                 return stats
             }
-
-            service = IOIteratorNext(iterator)
         }
 
         return nil
@@ -350,8 +342,9 @@ public final class DiskIOSampler: ObservableObject {
         guard result == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
 
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
             defer { IOObjectRelease(service) }
 
             if let stats = copyRegistryProperty(service, key: "Statistics") as? [String: Any],
@@ -359,8 +352,6 @@ public final class DiskIOSampler: ObservableObject {
                 totalRead += counters.read
                 totalWrite += counters.write
             }
-
-            service = IOIteratorNext(iterator)
         }
 
         return (totalRead, totalWrite)

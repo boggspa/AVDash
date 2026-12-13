@@ -55,6 +55,7 @@ public final class GPUClientsSampler: ObservableObject {
 
     #if os(macOS)
     private var timer: DispatchSourceTimer?
+    private let sampleGate = HardwareSampleGate()
     private let samplingQueue = DispatchQueue(label: "PodcastPreview.GPUClientsSampler", qos: .utility)
     private var previousGPUTime: [Int32: UInt64] = [:]
     #endif
@@ -103,7 +104,7 @@ public final class GPUClientsSampler: ObservableObject {
 
     public func triggerSample() {
         #if os(macOS)
-        samplingQueue.async { [weak self] in
+        sampleGate.submit(on: samplingQueue) { [weak self] in
             self?.sample()
         }
         #endif
@@ -111,7 +112,7 @@ public final class GPUClientsSampler: ObservableObject {
 
     private func initializeSamplingState() {
         #if os(macOS)
-        previousGPUTime = [:]
+        samplingQueue.async { [weak self] in self?.previousGPUTime = [:] }
         DispatchQueue.main.async {
             self.activeApps = []
             self.activeGPUPIDs = []
@@ -137,13 +138,9 @@ public final class GPUClientsSampler: ObservableObject {
         for (pid, totalTime) in byPID {
             if pid == selfPID || pid == 0 { continue }
 
-            let delta: UInt64
-            if let prev = previousGPUTime[pid], totalTime >= prev {
-                delta = totalTime - prev
-            } else {
-                // First sample for this PID — report as active if totalTime > 0.
-                delta = totalTime > 0 ? 1 : 0
-            }
+            // A cumulative counter at first sight (or after a reset) says
+            // nothing about activity during the current interval.
+            let delta = previousGPUTime[pid].flatMap { totalTime >= $0 ? totalTime - $0 : nil }
 
             let appInfo = runningApplicationProvider?.applicationInfo(for: pid)
             let name = appInfo?.localizedName ?? appInfo?.bundleIdentifier ?? "PID \(pid)"
@@ -153,7 +150,7 @@ public final class GPUClientsSampler: ObservableObject {
             // so app bundle IDs should remain visible in headless mode.
             if Self.excludedNames.contains(name) { continue }
 
-            let isActive = delta > 0
+            let isActive = (delta ?? 0) > 0
 
             apps.append(GPUClientApp(
                 pid: pid,
@@ -368,7 +365,7 @@ public final class GPUClientsSampler: ObservableObject {
 
 // MARK: - Live snapshot support
 
-public struct GPUClientsSamplerLiveSnapshot: Codable, Sendable {
+public struct GPUClientsSamplerLiveSnapshot: Codable, Equatable, Sendable {
     public var activeApps: [GPUClientsSampler.GPUClientApp]
 
     public init(activeApps: [GPUClientsSampler.GPUClientApp]) {

@@ -15,6 +15,7 @@ public final class NetworkInterfaceSampler: ObservableObject {
     @Published public private(set) var latestSnapshot: NetworkInterfaceSnapshot? = nil
 
     private var timer: DispatchSourceTimer?
+    private let sampleGate = HardwareSampleGate()
     private let samplingQueue = DispatchQueue(label: "PodcastPreview.NetworkInterfaceSampler", qos: .utility)
     private var cancellables: Set<AnyCancellable> = []
     private static let refreshIntervalSeconds = 300
@@ -54,7 +55,7 @@ public final class NetworkInterfaceSampler: ObservableObject {
     }
 
     public func triggerSample() {
-        samplingQueue.async { [weak self] in
+        sampleGate.submit(on: samplingQueue) { [weak self] in
             self?.sample()
         }
     }

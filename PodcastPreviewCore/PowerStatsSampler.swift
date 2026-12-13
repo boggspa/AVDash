@@ -197,7 +197,7 @@ public final class PowerStatsSampler: ObservableObject {
     #if os(macOS)
     private var timer: DispatchSourceTimer?
     private let samplingQueue = DispatchQueue(label: "PodcastPreview.PowerStatsSampler", qos: .utility)
-    private var lastCombinedPowerSampleTime: Date?
+    private var lastCombinedPowerSampleTime: TimeInterval?
     private var peakCombinedPowerWatts: Double = 0
     private var cpuPowerSeriesBuffer = PowerStatsSampler.makeSeries(for: .cpuPowerWatts, unit: .watts)
     private var gpuPowerSeriesBuffer = PowerStatsSampler.makeSeries(for: .gpuPowerWatts, unit: .watts)
@@ -206,13 +206,12 @@ public final class PowerStatsSampler: ObservableObject {
     private var cumulativeEnergySeriesBuffer = PowerStatsSampler.makeSeries(for: .cumulativeCombinedEnergyWh, unit: .wattHours)
     private var gpuFrequencySeriesBuffer = PowerStatsSampler.makeSeries(for: .gpuFrequencyMHz, unit: .megahertz)
     private var perCoreFrequencySeriesBuffers: [MetricSeries] = []
-    private var lastSystemSnapshotRefreshDate: Date?
+    private var lastSystemSnapshotRefreshTime: TimeInterval?
     private var cachedBatteryPercent: Int?
     private var cachedCycleCount: Int?
     private var cachedProcessCount: Int?
     private var cachedHardwareAgentStartDate: Date?
-    private var isFetchingLivePowerReadings = false
-    private var monitoringSessionID = UUID()
+    private var pendingRequest: UUID?
     private var lastUsableLivePowerReadings: LivePowerReadings?
     private var lastUsableLivePowerReadingsDate: Date?
     #endif
@@ -236,9 +235,9 @@ public final class PowerStatsSampler: ObservableObject {
         initializeForExternalClock()
 
         let interval = HardwareCollectionSettings.collectorIntervalSeconds()
-        let t = DispatchSource.makeTimerSource(queue: samplingQueue)
+        let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + .seconds(interval), repeating: .seconds(interval))
-        t.setEventHandler { [weak self] in self?.sample() }
+        t.setEventHandler { [weak self] in self?.triggerSample() }
         t.resume()
         timer = t
         #endif
@@ -259,12 +258,7 @@ public final class PowerStatsSampler: ObservableObject {
         cumulativeEnergySeriesBuffer = Self.makeSeries(for: .cumulativeCombinedEnergyWh, unit: .wattHours)
         gpuFrequencySeriesBuffer = Self.makeSeries(for: .gpuFrequencyMHz, unit: .megahertz)
         perCoreFrequencySeriesBuffers = []
-        lastSystemSnapshotRefreshDate = nil
-        cachedBatteryPercent = nil
-        cachedCycleCount = nil
-        cachedProcessCount = nil
-        cachedHardwareAgentStartDate = Self.readCurrentHardwareAgentStartDate()
-        isFetchingLivePowerReadings = false
+        samplingQueue.async { [weak self] in self?.lastSystemSnapshotRefreshTime = nil }
         lastUsableLivePowerReadings = nil
         lastUsableLivePowerReadingsDate = nil
         sampleStatus = .warmup
@@ -272,41 +266,33 @@ public final class PowerStatsSampler: ObservableObject {
         lastUsablePowerSampleDate = nil
         powerSampleSource = nil
         powerSampleFailureReason = nil
-        monitoringSessionID = UUID()
         let now = Date()
-        let sessionStartDate = cachedHardwareAgentStartDate ?? now
-        let initialHardwareAgentUptimeSeconds = cachedHardwareAgentStartDate.map {
-            max(0, now.timeIntervalSince($0))
-        }
-        hardwareAgentUptimeSeconds = initialHardwareAgentUptimeSeconds
-        monitoringSessionStartDate = sessionStartDate
-        DispatchQueue.main.async {
-            self.monitoringSessionStartDate = sessionStartDate
-            self.cpuPowerSeries = Self.makeSeries(for: .cpuPowerWatts, unit: .watts)
-            self.gpuPowerSeries = Self.makeSeries(for: .gpuPowerWatts, unit: .watts)
-            self.anePowerSeries = Self.makeSeries(for: .anePowerWatts, unit: .watts)
-            self.combinedPowerSeries = Self.makeSeries(for: .combinedPowerWatts, unit: .watts)
-            self.cumulativeEnergySeries = Self.makeSeries(for: .cumulativeCombinedEnergyWh, unit: .wattHours)
-            self.gpuFrequencySeries = Self.makeSeries(for: .gpuFrequencyMHz, unit: .megahertz)
-            self.perCoreFrequencySeries = []
-            self.latestSystemSnapshot = nil
-            self.latestReadingsSnapshot = nil
-            self.latestSnapshot = nil
-            self.sampleStatus = .warmup
-            self.lastPowerSampleDate = nil
-            self.lastUsablePowerSampleDate = nil
-            self.powerSampleSource = nil
-            self.powerSampleFailureReason = nil
-            self.hardwareAgentUptimeSeconds = initialHardwareAgentUptimeSeconds
-        }
+        monitoringSessionStartDate = now
+        cpuPowerSeries = cpuPowerSeriesBuffer
+        gpuPowerSeries = gpuPowerSeriesBuffer
+        anePowerSeries = anePowerSeriesBuffer
+        combinedPowerSeries = combinedPowerSeriesBuffer
+        cumulativeEnergySeries = cumulativeEnergySeriesBuffer
+        gpuFrequencySeries = gpuFrequencySeriesBuffer
+        perCoreFrequencySeries = []
+        latestSystemSnapshot = nil
+        latestReadingsSnapshot = nil
+        latestSnapshot = nil
         triggerSample()
         #endif
     }
 
     public func triggerSample() {
         #if os(macOS)
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.triggerSample() }
+            return
+        }
+        guard pendingRequest == nil, monitoringSessionStartDate != nil else { return }
+        let request = UUID()
+        pendingRequest = request
         samplingQueue.async { [weak self] in
-            self?.sample()
+            self?.sample(request: request)
         }
         #endif
     }
@@ -315,9 +301,8 @@ public final class PowerStatsSampler: ObservableObject {
         #if os(macOS)
         timer?.cancel()
         timer = nil
-        isFetchingLivePowerReadings = false
+        pendingRequest = nil
         sampleStatus = .unavailable
-        monitoringSessionID = UUID()
         monitoringSessionStartDate = nil
         hardwareAgentUptimeSeconds = nil
         #endif
@@ -332,11 +317,11 @@ public final class PowerStatsSampler: ObservableObject {
     }
 
     #if os(macOS)
-    private func sample() {
+    private func sample(request: UUID) {
         let uptime = ProcessInfo.processInfo.systemUptime
         let now = Date()
         let shouldRefreshSystemSnapshot =
-            lastSystemSnapshotRefreshDate.map { now.timeIntervalSince($0) >= Self.systemSnapshotRefreshInterval }
+            lastSystemSnapshotRefreshTime.map { uptime - $0 >= Self.systemSnapshotRefreshInterval }
             ?? true
 
         if shouldRefreshSystemSnapshot {
@@ -344,7 +329,7 @@ public final class PowerStatsSampler: ObservableObject {
             cachedCycleCount = Self.readBatteryCycleCount()
             cachedProcessCount = Self.readProcessCount()
             cachedHardwareAgentStartDate = Self.readCurrentHardwareAgentStartDate()
-            lastSystemSnapshotRefreshDate = now
+            lastSystemSnapshotRefreshTime = uptime
         }
 
         let systemSnapshot = SystemSnapshot(
@@ -354,7 +339,9 @@ public final class PowerStatsSampler: ObservableObject {
             processCount: cachedProcessCount
         )
 
+        let agentStartDate = cachedHardwareAgentStartDate
         DispatchQueue.main.async {
+            guard self.pendingRequest == request else { return }
             self.latestSystemSnapshot = systemSnapshot
             self.uptimeText = systemSnapshot.uptimeText
             self.batteryPercent = systemSnapshot.batteryPercent
@@ -362,7 +349,7 @@ public final class PowerStatsSampler: ObservableObject {
             self.processCount = systemSnapshot.processCount
 
             // Update hardware agent uptime
-            if let startDate = self.cachedHardwareAgentStartDate {
+            if let startDate = agentStartDate {
                 let agentUptime = now.timeIntervalSince(startDate)
                 self.hardwareAgentUptimeSeconds = max(0, agentUptime)
                 self.monitoringSessionStartDate = startDate
@@ -371,18 +358,13 @@ public final class PowerStatsSampler: ObservableObject {
             }
         }
 
-        guard !isFetchingLivePowerReadings else { return }
-        isFetchingLivePowerReadings = true
-        let sessionID = monitoringSessionID
-
         readLivePowerReadings { [weak self] livePowerReadings in
             guard let self else { return }
-            self.samplingQueue.async { [weak self] in
-                self?.isFetchingLivePowerReadings = false
-            }
+            let timestamp = Date()
+            let sampleTime = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async {
-                guard self.monitoringSessionID == sessionID else { return }
-                let timestamp = Date()
+                guard self.pendingRequest == request else { return }
+                self.pendingRequest = nil
 
                 var displayReadings = livePowerReadings
                 if livePowerReadings.hasUsableReadings {
@@ -415,27 +397,20 @@ public final class PowerStatsSampler: ObservableObject {
                 self.powerSampleSource = displayReadings.source
                 self.powerSampleFailureReason = displayReadings.failureReason
 
-                self.cpuPowerWattsText = displayReadings.cpuPowerWattsText
-                self.gpuPowerWattsText = displayReadings.gpuPowerWattsText
-                self.anePowerWattsText = displayReadings.anePowerWattsText
-                self.combinedPowerWattsText = displayReadings.combinedPowerWattsText
                 if shouldRecordLivePower, let combinedPowerWatts = displayReadings.combinedPowerWattsValue {
                     self.peakCombinedPowerWatts = max(self.peakCombinedPowerWatts, combinedPowerWatts)
-                    self.peakCombinedPowerWattsText = String(format: "%.3f W", self.peakCombinedPowerWatts)
                     if let lastSampleTime = self.lastCombinedPowerSampleTime {
-                        let deltaSeconds = timestamp.timeIntervalSince(lastSampleTime)
+                        let deltaSeconds = sampleTime - lastSampleTime
                         if deltaSeconds > 0, deltaSeconds <= 10 {
                             self.cumulativeCombinedEnergyWh += (combinedPowerWatts * deltaSeconds) / 3600.0
                         }
                     }
-                    self.lastCombinedPowerSampleTime = timestamp
-                    self.cumulativeCombinedEnergyText = Self.formatEnergy(self.cumulativeCombinedEnergyWh)
+                    self.lastCombinedPowerSampleTime = sampleTime
+                } else {
+                    self.lastCombinedPowerSampleTime = nil
                 }
-                self.gpuFrequencyMHzText = displayReadings.gpuFrequencyMHzText
-                self.perCoreFrequenciesHz = displayReadings.perCoreFrequenciesHz
-                self.livePowerReadingsText = displayReadings.summaryText
-                self.anePowerMilliwatts = displayReadings.anePowerMilliwatts
 
+                let capacity = Self.historyCapacity
                 let targetCoreCount = max(self.perCoreFrequencySeriesBuffers.count, displayReadings.perCoreFrequenciesHz.count)
                 if self.perCoreFrequencySeriesBuffers.count != targetCoreCount {
                     var rebuilt = (0..<targetCoreCount).map { _ in Self.makePerCoreFrequencySeries() }
@@ -455,22 +430,22 @@ public final class PowerStatsSampler: ObservableObject {
                     self.perCoreFrequencySeriesBuffers[index].append(
                         mhzValue,
                         at: timestamp,
-                        capacity: Self.historyCapacity
+                        capacity: capacity
                     )
                 }
 
-                self.cpuPowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.cpuPowerWattsValue : nil, at: timestamp, capacity: Self.historyCapacity)
-                self.gpuPowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.gpuPowerWattsValue : nil, at: timestamp, capacity: Self.historyCapacity)
-                self.anePowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.anePowerWattsValue : nil, at: timestamp, capacity: Self.historyCapacity)
-                self.combinedPowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.combinedPowerWattsValue : nil, at: timestamp, capacity: Self.historyCapacity)
+                self.cpuPowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.cpuPowerWattsValue : nil, at: timestamp, capacity: capacity)
+                self.gpuPowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.gpuPowerWattsValue : nil, at: timestamp, capacity: capacity)
+                self.anePowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.anePowerWattsValue : nil, at: timestamp, capacity: capacity)
+                self.combinedPowerSeriesBuffer.append(shouldRecordLivePower ? displayReadings.combinedPowerWattsValue : nil, at: timestamp, capacity: capacity)
                 self.cumulativeEnergySeriesBuffer.append(
                     shouldRecordLivePower && (displayReadings.combinedPowerWattsValue != nil || self.cumulativeCombinedEnergyWh > 0)
                         ? self.cumulativeCombinedEnergyWh
                         : nil,
                     at: timestamp,
-                    capacity: Self.historyCapacity
+                    capacity: capacity
                 )
-                self.gpuFrequencySeriesBuffer.append(shouldRecordLivePower ? displayReadings.gpuFrequencyMHzValue : nil, at: timestamp, capacity: Self.historyCapacity)
+                self.gpuFrequencySeriesBuffer.append(shouldRecordLivePower ? displayReadings.gpuFrequencyMHzValue : nil, at: timestamp, capacity: capacity)
 
                 self.cpuPowerSeries = self.cpuPowerSeriesBuffer
                 self.gpuPowerSeries = self.gpuPowerSeriesBuffer
@@ -937,10 +912,10 @@ public final class PowerStatsSampler: ObservableObject {
         ]
 
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
         process.standardOutput = outputPipe
-        process.standardError = errorPipe
+        process.standardError = FileHandle.nullDevice
 
+        let data: Data
         do {
             try process.run()
 
@@ -951,6 +926,7 @@ public final class PowerStatsSampler: ObservableObject {
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + 10.0, execute: timeoutTask)
 
+            data = outputPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             timeoutTask.cancel()
         } catch {
@@ -958,7 +934,6 @@ public final class PowerStatsSampler: ObservableObject {
         }
         guard process.terminationStatus == 0 else { return nil }
 
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
         return data.isEmpty ? nil : data
     }
     #endif
